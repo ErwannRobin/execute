@@ -16,8 +16,27 @@ import {
 } from "../vendor/unkernel/js/web.ts";
 import type { WorkerKernel } from "../vendor/unkernel/js/web.ts";
 
+const bootSteps = [
+  "Start the Linux kernel",
+  "Prepare the virtual disk",
+  "Start the X server",
+  "Start the Wine desktop",
+  "Load the desktop launcher",
+] as const;
+
+const restartSteps = ["Stop Wine", "Save the disk"] as const;
+
+export interface LoadingProgress {
+  step: number;
+  steps: readonly string[];
+}
+
+export function bootProgress(step: 1 | 2 | 3 | 4 | 5): LoadingProgress {
+  return { step, steps: bootSteps };
+}
+
 interface DesktopView {
-  loading(value: boolean): void;
+  loading(value: LoadingProgress | null): void;
   importing(value: boolean): void;
   restarting(value: boolean): void;
   sound(value: boolean): void;
@@ -185,15 +204,16 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
     view.importing(true);
     schedule(async () => {
       try {
-        view.loading(true);
+        view.loading({ step: 1, steps: restartSteps });
         await guestCommand(vm, "sh", [
           "-ec",
           "export HOME=/root WINEPREFIX=/root/.wine; chroot /r /wine/bin/wineserver -k15; chroot /r /wine/bin/wineserver -w",
         ]);
+        view.loading({ step: 2, steps: restartSteps });
         await flushDisk();
         location.reload();
       } catch (e) {
-        view.loading(false);
+        view.loading(null);
         console.error(e);
       } finally {
         view.restarting(false);
@@ -238,6 +258,16 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
     const s = decoder.decode(bytes, { stream: true });
     console.debug(s);
     recent = (recent + s).slice(-12000);
+    for (const [marker, step] of [
+      ["EXECUTE_WINE_STARTING", 4],
+      ["EXECUTE_DESKTOP_VISIBLE", 5],
+    ] as const) {
+      const at = recent.indexOf(marker);
+      if (at >= 0 && !ready) {
+        recent = recent.slice(at + marker.length);
+        view.loading(bootProgress(step));
+      }
+    }
     if (!ready && recent.includes("EXECUTE_DESKTOP_READY")) {
       ready = true;
       void resizeDesktop();
@@ -249,10 +279,10 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
             console.error(e);
           });
           setInterval(autosave, 5000);
-          view.loading(false);
+          view.loading(null);
           resolveReady();
         } catch (e) {
-          view.loading(false);
+          view.loading(null);
           console.error(e);
           rejectReady(e);
         }
@@ -263,7 +293,7 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
     if (!restarting && /EXECUTE_DESKTOP_STOPPED/.test(s)) {
       canvas.style.cursor = "";
       const error = new Error("The desktop session ended.");
-      view.loading(false);
+      view.loading(null);
       console.error(error);
       rejectReady(error);
     }
@@ -291,15 +321,17 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
       });
       bindInput(canvas, vm, () => ready, deleteSelected, clearDesktopSelection);
       paintFrames(canvas, vm);
+      view.loading(bootProgress(2));
       await prepareDisk(vm, disks.length > 1);
       if (disks.length > 1) return;
+      view.loading(bootProgress(3));
       appliedSize = initial.width + " " + initial.height;
       vm.write(
         `sh /desktop.sh ${initial.width} ${initial.height} ${locale}; echo EXECUTE_DESKTOP_''STOPPED\n`,
       );
     } catch (e) {
       rejectReady(e);
-      view.loading(false);
+      view.loading(null);
       console.error(e);
     }
   }

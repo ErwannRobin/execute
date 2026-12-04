@@ -156,22 +156,52 @@ button:focus-visible {
   padding: 1em;
   background: #151619;
 }
-#loading::before {
-  content: "";
-  width: 28px;
-  height: 28px;
-  border: 3px solid #44474e;
-  border-top-color: #c2d9ff;
+#loading small {
+  color: #adb2bb;
+  font-variant-numeric: tabular-nums;
+}
+#loading ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+  display: grid;
+  gap: 0.8rem;
+}
+#loading li {
+  display: grid;
+  grid-template-columns: 1.15rem 1fr;
+  align-items: center;
+  gap: 0.2rem 0.65rem;
+  color: #adb2bb;
+}
+.step-mark {
+  display: grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border: 1px solid currentColor;
   border-radius: 50%;
-  animation: spin 0.85s linear infinite;
+  font-size: 0.8rem;
 }
-@keyframes spin {
-  to {
-    transform: rotate(1turn);
-  }
+#loading li[aria-current] {
+  color: #f4f4ef;
 }
-@media (prefers-reduced-motion: reduce) {
-  #loading::before {
-    animation: none;
-  }
+li[aria-current] .step-mark {
+  outline: 2px solid #c2d9ff;
+  outline-offset: -2px;
+}
+li[aria-current] .step-mark::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  background: #c2d9ff;
+  border-radius: 50%;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }

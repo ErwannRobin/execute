@@ -44,13 +44,18 @@ rm -f "$drive/preview-selected" "$drive/preview-clear" "$drive/preview-selected.
 : > /r/tmp/preview-deletions
 echo "$1 $2" > /r/tmp/preview-size
 chroot /r /tmp/composer --resize "$1" "$2"
+echo EXECUTE_WINE_STARTING
 chroot /r /wine/bin/wine explorer "/desktop=ExecuteDesktop,${1}x${2}" /preview-desktop.exe >/r/tmp/wine.log 2>&1 &
 wp=$!
+desktop=
 for i in $(seq 1 600); do
- wid=$(chroot /r /usr/bin/xdotool search --onlyvisible --name "^Preview Desktop Icons$" 2>/dev/null | head -1)
- if [ -n "$wid" ]; then
-  desktop=$(chroot /r /usr/bin/xdotool search --onlyvisible --name ExecuteDesktop | head -1)
-  [ -n "$desktop" ] || { echo "Wine desktop window missing"; exit 1; }
+ if [ -z "$desktop" ]; then
+  desktop=$(chroot /r /usr/bin/xdotool search --onlyvisible --name ExecuteDesktop 2>/dev/null | head -1)
+  if [ -n "$desktop" ]; then
+   echo EXECUTE_DESKTOP_VISIBLE
+  fi
+ fi
+ if [ -n "$desktop" ] && chroot /r /usr/bin/xdotool search --onlyvisible --name '^Preview Desktop Icons$' >/dev/null 2>&1; then
   echo "$desktop" > /r/tmp/preview-desktop-id
   chroot /r /usr/bin/xdotool windowfocus "$desktop"
   chroot /r /tmp/composer "$desktop" &

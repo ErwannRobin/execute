@@ -1,6 +1,6 @@
 import { createSignal, onSettled } from "solid-js";
 import { render } from "@solidjs/web";
-import { createDesktop } from "./desktop";
+import { bootProgress, createDesktop, type LoadingProgress } from "./desktop";
 import "./style.css";
 
 const locales = {
@@ -17,7 +17,7 @@ function App() {
   const locale = localeFrom(localStorage.getItem("execute.wineLocale"));
   let canvas!: HTMLCanvasElement;
   let desktop: ReturnType<typeof createDesktop>;
-  const [loading, setLoading] = createSignal(true);
+  const [loading, setLoading] = createSignal<LoadingProgress | null>(bootProgress(1));
   const [importing, setImporting] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
   const [sound, setSound] = createSignal(false);
@@ -64,7 +64,7 @@ function App() {
               <select
                 aria-label="Wine locale"
                 title="Change Wine locale and restart"
-                disabled={loading() || importing() || restarting()}
+                disabled={!!loading() || importing() || restarting()}
                 onChange={(e) => {
                   localStorage.setItem("execute.wineLocale", localeFrom(e.currentTarget.value));
                   desktop.restart();
@@ -104,10 +104,26 @@ function App() {
         />
         <div
           id="loading"
-          role="status"
+          aria-label="Desktop progress"
           hidden={!loading()}
-          aria-label="Loading Wine"
-        />
+        >
+          <small role="status" aria-atomic="true">
+            Step {loading()?.step} of {loading()?.steps.length}
+            <span class="sr-only"> {loading()?.steps[(loading()?.step ?? 1) - 1]}</span>
+          </small>
+          <ol>
+            {loading()?.steps.map((label, index) => {
+              const current = () => loading()?.step === index + 1;
+              const done = () => (loading()?.step ?? 0) > index + 1;
+              return (
+                <li aria-current={current() ? "step" : undefined} class={done() ? "done" : ""}>
+                  <span class="step-mark" aria-hidden="true">{done() ? "✓" : ""}</span>
+                  <span>{label}</span>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
       </main>
     </>
   );
