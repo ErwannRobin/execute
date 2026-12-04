@@ -1,0 +1,24 @@
+{
+  "name": "execute",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "dev": "pnpm bundle:guest && vite",
+    "check": "tsc --noEmit",
+    "build": "pnpm check && pnpm bundle:guest && vite build",
+    "preview": "vite preview",
+    "bundle:guest": "bash scripts/bundle-guest.sh"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.4",
+    "@zip.js/zip.js": "2.25.1",
+    "solid-js": "2.0.4"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "@types/node": "^26.0.0",
+    "typescript": "~7.0.2",
+    "vite": "8.4.1"
+  }
+}

@@ -1,0 +1,10 @@
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+index 9fd994d0f..8dcd2916c 100644
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -129 +129,5 @@ config PGTABLE_LEVELS
+ endmenu
++
++config ARCH_FORCE_MAX_ORDER
++	int
++	default 14
