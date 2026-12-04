@@ -1,4 +1,4 @@
-import { access, stat, utimes } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import solid from "@solidjs/vite-plugin";
@@ -26,28 +26,17 @@ export default defineConfig({
     browserJit(),
     {
       name: "execute-runtime-disk",
-      async buildStart() {
-        try {
-          await access("public/runtime/wine.ext4");
-        } catch {
-          this.error(
-            "Missing public/runtime/wine.ext4. Run scripts/build-disk.sh on Linux.",
-          );
-        }
-      },
       async writeBundle(options) {
-        // Vite serves file-size/mtime ETags. Retain the disk identity across UI builds.
-        const source = await stat("public/runtime/wine.ext4");
-        await utimes(
-          resolve(options.dir ?? "dist", "runtime/wine.ext4"),
-          source.atime,
-          source.mtime,
-        );
+        if (process.env.VITE_RUNTIME_BASE_URL) return;
+        const out = resolve(options.dir ?? "dist", "runtime");
+        await mkdir(out, { recursive: true });
+        for (const name of ["kernel.wasm", "debian.tar.xz", "wine-11.23.tar.xz", "archives.sha256"])
+          await copyFile(resolve("public/runtime", name), resolve(out, name));
       },
     },
   ],
   worker: { format: "es", plugins: () => [browserJit()] },
-  build: { target: "esnext" },
+  build: { copyPublicDir: false, target: "esnext" },
   server: { headers, hmr: false },
   preview: { headers },
 });

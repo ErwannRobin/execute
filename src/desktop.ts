@@ -1,3 +1,4 @@
+import { diskSpecs, prepareDisk, runtimeAsset } from "./disk";
 import { bindInput, paintFrames, viewport } from "./display";
 import {
   unpack,
@@ -273,33 +274,14 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
         throw Error(
           "This browser does not support WebAssembly JSPI. Open the preview in the latest version of Chrome.",
         );
-      const disk = new URL("runtime/wine.ext4", location.href).href;
-      const probe = await fetch(disk, {
-        headers: { Range: "bytes=0-15" },
-        cache: "no-cache",
-      });
-      const version = probe.headers.get("etag");
-      await probe.body?.cancel();
-      if (probe.status !== 206 || !version)
-        throw Error(
-          "The virtual disk requires byte-range support and an ETag.",
-        );
-      const persist = "execute:" + disk + ":" + version;
-      await new Promise<void>((resolve, reject) => {
-        navigator.locks
-          .request(persist, () => {
-            resolve();
-            return new Promise<void>(() => {});
-          })
-          .catch(reject);
-      });
+      const disks = await diskSpecs();
       const initial = viewport(canvas);
       vm = await createKernel({
         worker: true,
-        kernel: new URL("runtime/kernel.wasm", location.href),
+        kernel: runtimeAsset("kernel.wasm"),
         memoryMiB: 2400,
         jit: true,
-        disks: [{ kind: "http", url: disk, persist, chunkSize: 1024 * 1024 }],
+        disks,
         display: initial,
         sound: audio,
         onDiskError: (_i, e) => {
@@ -309,7 +291,8 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
       });
       bindInput(canvas, vm, () => ready, deleteSelected, clearDesktopSelection);
       paintFrames(canvas, vm);
-      await vm.exec("true");
+      await prepareDisk(vm, disks.length > 1);
+      if (disks.length > 1) return;
       appliedSize = initial.width + " " + initial.height;
       vm.write(
         `sh /desktop.sh ${initial.width} ${initial.height} ${locale}; echo EXECUTE_DESKTOP_''STOPPED\n`,

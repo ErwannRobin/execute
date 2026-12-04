@@ -16,3 +16,5 @@ fi
 KW_RELEASE=1 guest/build.sh base
 cp vendor/build/kernel/vmlinux32.wasm "$project/guest/bin/kernel.wasm"
 gzip -nc vendor/build/initramfs/base.cpio > "$project/guest/bin/base.cpio.gz"
+kernel/build.sh datadisk
+cp vendor/build/disk/kwdata.kwsparse.gz "$project/guest/bin/blank.kwsparse.gz"

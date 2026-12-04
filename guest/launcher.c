@@ -299,7 +299,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l)
     return DefWindowProcW(hwnd,msg,w,l);
 }
 
-/* Configure the stock Wine window decorations through Win32. Install this
+/* Configure Wine window decorations through Win32. Install this
  * default once so later user changes survive a restart. */
 static void configure_ui_font(void)
 {

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Run as root on Debian/Ubuntu Linux. The image contains no user applications.
+# Run as root on Debian/Ubuntu Linux. Package the guest userland for first boot.
 set -euo pipefail
 project=$(cd "$(dirname "$0")/.." && pwd)
-out=${1:-"$project/public/runtime/wine.ext4"}
-mkdir -p "$(dirname "$out")"
+out=${1:-"$project/public/runtime"}
+mkdir -p "$out"
 tmp=$(mktemp -d)
-image=$(mktemp "$(dirname "$out")/wine.ext4.XXXXXX")
-trap 'rm -rf "$tmp"; rm -f "$image"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 root=$tmp/root
 mkdir -p "$root"/{dev,proc,sys,root,tmp,run,etc,usr/bin,usr/sbin,usr/lib,usr/lib64} "$tmp/lists/partial" "$tmp/archives/partial" "$tmp/empty"
 for name in bin sbin lib lib64; do ln -s "usr/$name" "$root/$name"; done
@@ -38,10 +37,8 @@ if [[ ! -f "$archive" ]]; then
   curl -fL --retry 3 https://github.com/Kron4ek/Wine-Builds/releases/download/11.23/wine-11.23-amd64-wow64.tar.xz -o "$archive"
 fi
 echo "9f5cda8a0f5f8ca0e08337fd133952ae49f0eddf9f63a6879ccec47cdfcc294d  $archive" | sha256sum -c -
-mkdir "$root/wine"
-tar -xJf "$archive" --strip-components=1 -C "$root/wine"
 ldconfig -r "$root"
-truncate -s 4G "$image"
-mkfs.ext4 -q -F -m 0 -L execute -d "$root" "$image"
-chmod 644 "$image"
-mv -f "$image" "$out"
+tar -C "$root" -cJf "$tmp/debian.tar.xz" .
+cp "$archive" "$out/wine-11.23.tar.xz"
+mv "$tmp/debian.tar.xz" "$out/debian.tar.xz"
+(cd "$out" && sha256sum debian.tar.xz wine-11.23.tar.xz > archives.sha256)

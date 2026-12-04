@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 mkdir -p /r
-mount -t ext4 /dev/wda /r
+mount --bind /data/execute /r
 mount --bind /dev /r/dev
 mount -t proc proc /r/proc
 mount -t sysfs sysfs /r/sys
