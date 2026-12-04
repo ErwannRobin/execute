@@ -2,6 +2,8 @@
 
 Run Windows executables in a browser with Wine 11.23, kwemu x86 and unkernel. The interface uses Solid 2, TypeScript and Vite.
 
+![Pikachu Volleyball running in a Wine window on the Execute desktop](docs/execute.png)
+
 ```sh
 git submodule update --init
 mise install
