@@ -29,10 +29,11 @@ const restartSteps = ["Stop Wine", "Save the disk"] as const;
 export interface LoadingProgress {
   step: number;
   steps: readonly string[];
+  percent?: number;
 }
 
-export function bootProgress(step: 1 | 2 | 3 | 4 | 5): LoadingProgress {
-  return { step, steps: bootSteps };
+export function bootProgress(step: 1 | 2 | 3 | 4 | 5, percent?: number): LoadingProgress {
+  return { step, steps: bootSteps, percent };
 }
 
 interface DesktopView {
@@ -304,6 +305,15 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
         throw Error(
           "This browser does not support WebAssembly JSPI. Open the preview in the latest version of Chrome.",
         );
+      function progressFor(step: 1 | 2) {
+        let previous: number | undefined;
+        return (percent?: number) => {
+          if (percent === previous) return;
+          previous = percent;
+          view.loading(bootProgress(step, percent));
+        };
+      }
+      const kernelProgress = progressFor(1);
       const disks = await diskSpecs();
       const initial = viewport(canvas);
       vm = await createKernel({
@@ -317,12 +327,19 @@ export function createDesktop(canvas: HTMLCanvasElement, view: DesktopView) {
         onDiskError: (_i, e) => {
           console.error("Could not save the virtual disk", e);
         },
+        onProgress(event) {
+          if (event.stage === "download" && event.what === "kernel") {
+            kernelProgress(event.total > 0 && !event.done
+              ? Math.min(100, Math.floor(100 * event.loaded / event.total))
+              : undefined);
+          }
+        },
         onOutput: output,
       });
       bindInput(canvas, vm, () => ready, deleteSelected, clearDesktopSelection);
       paintFrames(canvas, vm);
       view.loading(bootProgress(2));
-      await prepareDisk(vm, disks.length > 1);
+      await prepareDisk(vm, disks.length > 1, progressFor(2));
       if (disks.length > 1) return;
       view.loading(bootProgress(3));
       appliedSize = initial.width + " " + initial.height;

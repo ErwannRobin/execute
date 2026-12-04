@@ -13,7 +13,8 @@
   "dependencies": {
     "@solidjs/web": "2.0.4",
     "@zip.js/zip.js": "2.25.1",
-    "solid-js": "2.0.4"
+    "solid-js": "2.0.4",
+    "xz-decompress": "0.2.3"
   },
   "devDependencies": {
     "@solidjs/vite-plugin": "3.0.1",

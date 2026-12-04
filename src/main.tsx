@@ -1,4 +1,4 @@
-import { createSignal, onSettled } from "solid-js";
+import { createMemo, createSignal, onSettled } from "solid-js";
 import { render } from "@solidjs/web";
 import { bootProgress, createDesktop, type LoadingProgress } from "./desktop";
 import "./style.css";
@@ -18,10 +18,12 @@ function App() {
   let canvas!: HTMLCanvasElement;
   let desktop: ReturnType<typeof createDesktop>;
   const [loading, setLoading] = createSignal<LoadingProgress | null>(bootProgress(1));
+  const steps = createMemo(() => loading()?.steps);
   const [importing, setImporting] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
   const [sound, setSound] = createSignal(false);
 
+  const headerDisabled = () => !!loading() || restarting();
   const [expanded, setExpanded] = createSignal(true);
 
   onSettled(() => {
@@ -46,7 +48,7 @@ function App() {
                 type="file"
                 accept=".exe,.zip"
                 multiple
-                disabled={importing()}
+                disabled={headerDisabled() || importing()}
                 onChange={(e) => {
                   const files = Array.from(e.currentTarget.files ?? []);
                   e.currentTarget.value = "";
@@ -55,6 +57,7 @@ function App() {
               />
             </label>
             <button
+              disabled={headerDisabled()}
               aria-pressed={sound() ? "true" : "false"}
               onClick={() => void desktop.toggleSound()}
             >
@@ -64,7 +67,7 @@ function App() {
               <select
                 aria-label="Wine locale"
                 title="Change Wine locale and restart"
-                disabled={!!loading() || importing() || restarting()}
+                disabled={headerDisabled() || importing()}
                 onChange={(e) => {
                   localStorage.setItem("execute.wineLocale", localeFrom(e.currentTarget.value));
                   desktop.restart();
@@ -75,7 +78,7 @@ function App() {
                 ))}
               </select>
             </span>
-            <button disabled={restarting()} onClick={() => desktop.restart()}>
+            <button disabled={headerDisabled()} onClick={() => desktop.restart()}>
               Restart
             </button>
           </div>
@@ -112,12 +115,27 @@ function App() {
             <span class="sr-only"> {loading()?.steps[(loading()?.step ?? 1) - 1]}</span>
           </small>
           <ol>
-            {loading()?.steps.map((label, index) => {
+            {steps()?.map((label, index) => {
               const current = () => loading()?.step === index + 1;
               const done = () => (loading()?.step ?? 0) > index + 1;
               return (
                 <li aria-current={current() ? "step" : undefined} class={done() ? "done" : ""}>
-                  <span class="step-mark" aria-hidden="true">{done() ? "✓" : ""}</span>
+                  <span class="step-mark"
+                    role={current() ? "progressbar" : undefined}
+                    aria-hidden={current() ? undefined : "true"}
+                    aria-label={current() ? label : undefined}
+                    aria-valuenow={current() ? loading()?.percent : undefined}
+                  >
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <circle class="step-track" cx="10" cy="10" r="8" />
+                      {current() && <circle
+                        class={loading()?.percent === undefined ? "step-arc spinning" : "step-arc"}
+                        cx="10" cy="10" r="8" pathLength="100"
+                        stroke-dasharray={`${loading()?.percent ?? 25} 100`}
+                      />}
+                    </svg>
+                    {done() && "✓"}
+                  </span>
                   <span>{label}</span>
                 </li>
               );
