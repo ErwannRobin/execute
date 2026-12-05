@@ -1,4 +1,4 @@
 [submodule "vendor/unkernel"]
 	path = vendor/unkernel
 	url = https://github.com/disjukr/unkernel.git
-	branch = integration/pr195-pr181-pr200
+	branch = integration/pr181-pr200
