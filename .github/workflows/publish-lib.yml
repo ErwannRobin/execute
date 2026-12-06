@@ -1,0 +1,57 @@
+name: Publish library to npm
+
+on:
+  push:
+    tags: ['lib-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - run: pnpm install --frozen-lockfile
+
+      - name: Set package version from tag
+        id: release
+        working-directory: lib
+        run: |
+          version=${GITHUB_REF_NAME#lib-v}
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern="^$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          if [[ ! "$version" =~ $pattern ]]; then
+            printf 'Expected a version tag such as lib-v1.2.3, got %s\n' "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          npm version "$version" --allow-same-version --no-git-tag-version --ignore-scripts
+          dist_tag=latest
+          if [[ "$version" == *-* ]]; then
+            dist_tag=next
+          fi
+          printf 'version=%s\ndist_tag=%s\n' "$version" "$dist_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build and pack library
+        working-directory: lib
+        run: npm pack --foreground-scripts --pack-destination "$RUNNER_TEMP"
+
+      - name: Publish public package
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          DIST_TAG: ${{ steps.release.outputs.dist_tag }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/execute-publish.npmrc
+        run: |
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          npm publish "$RUNNER_TEMP/disjukr-execute-$VERSION.tgz" --registry https://registry.npmjs.org/ --access public --tag "$DIST_TAG"

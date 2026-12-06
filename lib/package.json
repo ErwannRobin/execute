@@ -4,6 +4,9 @@
   "description": "Run Windows executables in the browser with Wine and WebAssembly.",
   "license": "SEE LICENSE IN dist/licenses/LICENSE",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./dist/types/index.d.ts",
@@ -12,7 +15,7 @@
     "./style.css": "./dist/style.css"
   },
   "bin": {
-    "execute-runtime-assets": "./bin/copy-assets.js"
+    "execute-runtime-assets": "bin/copy-assets.js"
   },
   "files": [
     "dist/assets",
