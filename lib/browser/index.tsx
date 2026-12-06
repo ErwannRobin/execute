@@ -1003,6 +1003,7 @@ export function ExecuteDesktop(props: ExecuteDesktopProps): JSX.Element {
                     }}
                     onClick={(e) => showTask(app, e)}
                   >
+                    <span class="execute-task-plates" aria-hidden="true" />
                     {createAppIcon(slot.icon.src)}
                   </button>
                 </div>

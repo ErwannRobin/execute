@@ -54,9 +54,7 @@ function Demo() {
               aria-label="Add files"
               title="Add files"
               onClick={() => picker.click()}
-            >
-              ＋
-            </button>
+            />
             <input
               type="file"
               ref={picker}
