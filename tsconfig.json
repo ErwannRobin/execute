@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "vite.config.ts", "vendor/unkernel/js/**/*.d.ts"]
+  "include": ["src", "vite.config.ts"]
 }

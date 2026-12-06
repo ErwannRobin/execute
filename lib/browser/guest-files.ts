@@ -1,0 +1,203 @@
+import type { ExecuteFileSystem } from "./file-system";
+
+type Request =
+  | {
+      op: "fileOpen";
+      path: string;
+      access: number;
+      share: number;
+      mode: number;
+    }
+  | { op: "fileBeginRead"; handle: number; count: number }
+  | { op: "fileWrite"; handle: number; bytes: Uint8Array }
+  | { op: "fileClose"; handle: number };
+
+const CREATE_NEW = 1,
+  CREATE_ALWAYS = 2,
+  OPEN_EXISTING = 3,
+  OPEN_ALWAYS = 4,
+  TRUNCATE_EXISTING = 5;
+const FILE_READ_DATA = 1,
+  FILE_WRITE_DATA = 2,
+  FILE_APPEND_DATA = 4;
+const GENERIC_ALL = 0x10000000,
+  GENERIC_WRITE = 0x40000000,
+  GENERIC_READ = 0x80000000;
+const FILE_NOT_FOUND = 2,
+  ACCESS_DENIED = 5,
+  INVALID_HANDLE = 6,
+  SHARING_VIOLATION = 32;
+const FILE_EXISTS = 80,
+  INVALID_PARAMETER = 87,
+  ALREADY_EXISTS = 183;
+
+interface Reply {
+  status: number;
+  values?: number[];
+  bytes?: Uint8Array;
+}
+interface OpenFile {
+  pid: number;
+  path: string;
+  offset: number;
+  access: number;
+  share: number;
+  appendOnly: boolean;
+}
+interface FileState {
+  tail: Promise<void>;
+  pending: number;
+  handles: Set<OpenFile>;
+}
+
+// Separate launches can share the same adapter. Serialize each path's read-modify-write
+// operations, including creation checks, across all desktops using that adapter.
+const volumes = new WeakMap<ExecuteFileSystem, Map<string, FileState>>();
+export function guestFiles(fs: ExecuteFileSystem) {
+  const volume = volumes.get(fs) ?? new Map<string, FileState>();
+  volumes.set(fs, volume);
+  const handles = new Map<number, OpenFile>();
+  const exited = new Set<number>();
+  let disposed = false;
+  let next = 0x40000001;
+  function close(id: number, file: OpenFile) {
+    handles.delete(id);
+    const key = file.path.toLowerCase();
+    const state = volume.get(key)!;
+    state.handles.delete(file);
+    if (!state.pending && !state.handles.size) volume.delete(key);
+  }
+  async function request(pid: number, q: Request): Promise<Reply> {
+    const file = q.op === "fileOpen" ? undefined : handles.get(q.handle);
+    if (q.op !== "fileOpen" && file?.pid !== pid)
+      return { status: INVALID_HANDLE };
+    const path = q.op === "fileOpen" ? q.path : file!.path;
+    const key = path.toLowerCase();
+    const state = volume.get(key) ?? {
+      tail: Promise.resolve(),
+      pending: 0,
+      handles: new Set<OpenFile>(),
+    };
+    volume.set(key, state);
+    ++state.pending;
+    const result = state.tail
+      .then(async (): Promise<Reply> => {
+        if (disposed || exited.has(pid)) return { status: 6 };
+        if (q.op === "fileOpen") {
+          const read = !!(
+            q.access &
+            (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA)
+          );
+          const write = !!(
+            q.access &
+            (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)
+          );
+          const access = Number(read) | (Number(write) << 1);
+          if (q.mode < CREATE_NEW || q.mode > TRUNCATE_EXISTING)
+            return { status: INVALID_PARAMETER };
+          if (
+            (write && !fs.writeFile) ||
+            (q.mode === TRUNCATE_EXISTING && !write)
+          )
+            return { status: ACCESS_DENIED };
+          for (const other of state.handles)
+            if (access & ~other.share || other.access & ~q.share)
+              return { status: SHARING_VIOLATION };
+          const contents = await fs.readFile(path);
+          if (contents && q.mode === CREATE_NEW) return { status: FILE_EXISTS };
+          if (
+            !contents &&
+            (q.mode === OPEN_EXISTING || q.mode === TRUNCATE_EXISTING)
+          )
+            return { status: FILE_NOT_FOUND };
+          const clear =
+            !contents ||
+            q.mode === CREATE_ALWAYS ||
+            q.mode === TRUNCATE_EXISTING;
+          if (clear) {
+            if (!fs.writeFile) return { status: ACCESS_DENIED };
+            await fs.writeFile(path, new Uint8Array());
+          }
+          if (disposed || exited.has(pid)) return { status: INVALID_HANDLE };
+          const id = next;
+          next += 4;
+          const opened = {
+            pid,
+            path,
+            offset: 0,
+            access,
+            share: q.share,
+            appendOnly:
+              !!(q.access & FILE_APPEND_DATA) &&
+              !(q.access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA)),
+          };
+          handles.set(id, opened);
+          state.handles.add(opened);
+          return {
+            status: 0,
+            values: [
+              id,
+              clear
+                ? 0
+                : contents instanceof Blob
+                  ? contents.size
+                  : contents!.length,
+              contents && (q.mode === CREATE_ALWAYS || q.mode === OPEN_ALWAYS)
+                ? ALREADY_EXISTS
+                : 0,
+            ],
+          };
+        }
+        if (!file || !handles.has(q.handle)) return { status: INVALID_HANDLE };
+        if (q.op === "fileClose") {
+          close(q.handle, file);
+          return { status: 0 };
+        }
+        if (!(file.access & (q.op === "fileWrite" ? 2 : 1)))
+          return { status: ACCESS_DENIED };
+        const contents = await fs.readFile(path);
+        if (!contents) return { status: FILE_NOT_FOUND };
+        if (q.op === "fileBeginRead") {
+          const end = file.offset + q.count;
+          const chunk =
+            contents instanceof Blob
+              ? new Uint8Array(
+                  await contents.slice(file.offset, end).arrayBuffer(),
+                )
+              : new Uint8Array(contents.subarray(file.offset, end));
+          file.offset += chunk.length;
+          return { status: 0, bytes: chunk };
+        }
+        if (!q.bytes.length) return { status: 0, values: [0] };
+        const bytes =
+          contents instanceof Blob
+            ? new Uint8Array(await contents.arrayBuffer())
+            : contents;
+        const offset = file.appendOnly ? bytes.length : file.offset;
+        const updated = new Uint8Array(
+          Math.max(bytes.length, offset + q.bytes.length),
+        );
+        updated.set(bytes);
+        updated.set(q.bytes, offset);
+        await fs.writeFile!(path, updated);
+        file.offset = offset + q.bytes.length;
+        return { status: 0, values: [q.bytes.length] };
+      })
+      .catch((): Reply => ({ status: ACCESS_DENIED }));
+    state.tail = result.then(() => {});
+    try {
+      return await result;
+    } finally {
+      if (!--state.pending && !state.handles.size) volume.delete(key);
+    }
+  }
+  return {
+    request,
+    release(pid?: number) {
+      if (pid === undefined) disposed = true;
+      else exited.add(pid);
+      for (const [id, file] of handles)
+        if (pid === undefined || file.pid === pid) close(id, file);
+    },
+  };
+}

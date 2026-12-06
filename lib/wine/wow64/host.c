@@ -1,0 +1,176 @@
+/* Browser platform for the Wine wow64cpu transition and wow64win service table. */
+#include <windows.h>
+#include <winternl.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "win32-service.h"
+
+__declspec(dllimport) void *WINAPI RtlGetCurrentPeb(void);
+__declspec(dllimport) NTSTATUS WINAPI NtAllocateVirtualMemory(HANDLE,void **,ULONG_PTR,SIZE_T *,ULONG,ULONG);
+__declspec(dllimport) void InitWowTeb(void *);
+__declspec(dllimport) unsigned SurfaceOpen32(LPCWSTR,int,int,LPCWSTR,HMENU,DWORD,DWORD,HWND,int,int);
+__declspec(dllimport) unsigned RegisterDisplayClass(LPCWSTR,WNDPROC);
+__declspec(dllimport) unsigned GuiRequest(HWND,unsigned,unsigned,unsigned *);
+__declspec(dllimport) void SurfacePresent(HWND,void *,SIZE_T);
+__declspec(dllimport) HDC DisplayDC(HWND,int,int,HMENU);
+__declspec(dllimport) HDC DisplayWindowDC(HWND);
+__declspec(dllimport) void *DisplayBits(HDC);
+__declspec(dllimport) HMENU DisplayFreeDC(HDC);
+
+#define __ASM_NAME(name) name
+#define __ASM_GLOBAL_FUNC(name,body) __asm__(".text\n.globl " #name "\n.seh_proc " #name "\n" #name ":\n" body "\n.seh_endproc\n");
+UINT cs32_sel=0x23, ss32_sel=0x2b;
+#include "cpu.inc"
+/* Wine BTCpuProcessInit's thunk, linked read/execute in the low native image. */
+__asm__(".section .text\n.globl bop\nbop:\n.byte 0xff,0x2d\n.long bop+6\n.long syscall_32to64\n.short 0x33\n.byte 0xff,0x2d\n.long bop+18\n.long unix_call_32to64\n.short 0x33");
+extern const char bop[];
+void BTCpuSimulate(void);
+
+typedef struct { USHORT Length, MaximumLength; ULONG Buffer; } UNICODE_STRING32;
+static ULONG get_ulong(UINT **args) { return *(*args)++; }
+static void *get_ptr(UINT **args) { return ULongToPtr(*(*args)++); }
+static HANDLE get_handle(UINT **args) { return LongToHandle(*(*args)++); }
+
+static HWND NtUserCreateWindowEx(DWORD ex,UNICODE_STRING *cls,UNICODE_STRING *version,
+        UNICODE_STRING *title,DWORD style,int x,int y,int width,int height,HWND parent,
+        HMENU menu,HINSTANCE image,void *params,DWORD flags,HINSTANCE client,const WCHAR *name,BOOL ansi)
+{
+    if (!cls) return NULL;
+    return ULongToHandle(SurfaceOpen32(title ? title->Buffer : NULL,width,height,cls->Buffer,menu,style,ex,parent,x,y));
+}
+typedef NTSTATUS (WINAPI *service)(UINT *);
+typedef struct { service const *ServiceTable; unsigned ServiceLimit; } SYSTEM_SERVICE_TABLE;
+static const SYSTEM_SERVICE_TABLE syscall_tables[4];
+static NTSTATUS wow64_syscall(UINT *args,service fn) { return fn ? fn(args) : (NTSTATUS)0xc000001c; }
+/* None of the registered thunks uses Wine's temporary argument allocator. */
+static void free_temp_data(void) {}
+#define ERR(...) ((void)0)
+#define STATUS_INVALID_SYSTEM_SERVICE ((NTSTATUS)0xc000001c)
+#include "dispatch.inc"
+
+#define P(i) ULongToPtr(a[i])
+#define H(i) ULongToHandle(a[i])
+#define S(name) static NTSTATUS WINAPI svc_##name(UINT *a)
+static ULONG ptr32(const void *p) { if ((UINT_PTR)p>UINT32_MAX) ExitProcess(ERROR_ARITHMETIC_OVERFLOW); return PtrToUlong(p); }
+static HINSTANCE image;
+S(ExitProcess) { ExitProcess(a[0]); }
+S(GetProcessHeap) { return ptr32(GetProcessHeap()); }
+S(HeapAlloc) { return ptr32(HeapAlloc(H(0),a[1],a[2])); }
+S(HeapFree) { return HeapFree(H(0),a[1],P(2)); }
+__declspec(dllimport) unsigned DisplayTicks(void);
+__declspec(dllimport) unsigned DisplayAudio(unsigned,void *);
+S(DisplayTicks) { return DisplayTicks(); }
+S(DisplayAudio) { return DisplayAudio(a[0],P(1)); }
+S(HeapCreate) { return ptr32(HeapCreate(a[0],a[1],a[2])); }
+S(HeapSize) { return HeapSize(H(0),a[1],P(2)); }
+S(GetCommandLineW) {
+    static WCHAR *command;
+    if(!command) {
+        WCHAR *src=GetCommandLineW(); size_t n=0;
+        while(src[n]) ++n;
+        command=HeapAlloc(GetProcessHeap(),0,(n+1)*2);
+        if(!command) return 0;
+        for(size_t i=0;i<=n;i++) command[i]=src[i];
+    }
+    return ptr32(command);
+}
+S(WideCharToMultiByte) { return WideCharToMultiByte(a[0],a[1],P(2),a[3],P(4),a[5],P(6),P(7)); }
+S(FreeResource) { return FreeResource(P(0)); }
+S(CreateFileA) { return HandleToLong(CreateFileA(P(0),a[1],a[2],NULL,a[4],a[5],H(6))); }
+S(CreateFileW) { return HandleToLong(CreateFileW(P(0),a[1],a[2],NULL,a[4],a[5],H(6))); }
+S(WriteFile) { return WriteFile(H(0),P(1),a[2],P(3),P(4)); }
+S(ReadFile) { return ReadFile(H(0),P(1),a[2],P(3),P(4)); }
+S(CloseHandle) { return CloseHandle(H(0)); }
+S(GetLastError) { return GetLastError(); }
+S(FindResourceA) { return ptr32(FindResourceA(a[0]?P(0):image,P(1),P(2))); }
+S(FindResourceW) { return ptr32(FindResourceW(a[0]?P(0):image,P(1),P(2))); }
+S(SizeofResource) { return SizeofResource(a[0]?P(0):image,P(1)); }
+S(LoadResource) { return ptr32(LoadResource(a[0]?P(0):image,P(1))); }
+S(LockResource) { return ptr32(LockResource(P(0))); }
+S(GetACP) { return GetACP(); }
+S(MultiByteToWideChar) { return MultiByteToWideChar(a[0],a[1],P(2),a[3],P(4),a[5]); }
+S(RegisterDisplayClass) { return RegisterDisplayClass(P(0),P(1)); }
+S(GuiRequest) { return GuiRequest(H(0),a[1],a[2],P(3)); }
+S(SurfacePresent) { SurfacePresent(H(0),P(1),a[2]); return 0; }
+__declspec(dllimport) HMENU DisplayMenu(HDC);
+S(DisplayMenu) {return ptr32(DisplayMenu(H(0)));}
+S(DisplayDC) { return ptr32(DisplayDC(H(0),a[1],a[2],H(3))); }
+S(DisplayWindowDC) { return ptr32(DisplayWindowDC(H(0))); }
+S(DisplayBits) { return ptr32(DisplayBits(H(0))); }
+__declspec(dllimport) BOOL DisplayResizeDC(HDC,int,int);
+S(DisplayResizeDC) { return DisplayResizeDC(H(0),a[1],a[2]); }
+S(DisplayFreeDC) { return ptr32(DisplayFreeDC(H(0))); }
+S(PatBlt) { return PatBlt(H(0),a[1],a[2],a[3],a[4],a[5]); }
+S(SelectObject) { return ptr32(SelectObject(H(0),H(1))); }
+S(CreateSolidBrush) { return ptr32(CreateSolidBrush(a[0])); }
+
+S(CreateCompatibleDC) {return ptr32(CreateCompatibleDC(H(0)));}
+S(DeleteDC) {return DeleteDC(H(0));}
+S(DeleteObject) {return DeleteObject(H(0));}
+S(GetStockObject) {return ptr32(GetStockObject(a[0]));}
+S(GetDeviceCaps) {return GetDeviceCaps(H(0),a[1]);}
+S(CreateDIBSection) {
+    void *bits=NULL;
+    HBITMAP b=CreateDIBSection(H(0),P(1),a[2],&bits,H(4),a[5]);
+    if(b) *(UINT *)P(3)=ptr32(bits);
+    return ptr32(b);
+}
+S(GetDIBColorTable) {return GetDIBColorTable(H(0),a[1],a[2],P(3));}
+S(SetDIBColorTable) {return SetDIBColorTable(H(0),a[1],a[2],P(3));}
+S(StretchBlt) {return StretchBlt(H(0),a[1],a[2],a[3],a[4],H(5),a[6],a[7],a[8],a[9],a[10]);}
+static const service win32[] = {[CREATE_WINDOW_SERVICE & 0xfff] = wow64_NtUserCreateWindowEx};
+static const service platform[] = {
+#include "private-services.inc"
+};
+static const SYSTEM_SERVICE_TABLE syscall_tables[4] = {
+    [1]={win32,ARRAYSIZE(win32)}
+};
+static NTSTATUS WINAPI unix_dispatch(UINT64 handle,UINT code,UINT *args)
+{
+    if (handle!=1 || code>=ARRAYSIZE(platform)) return STATUS_INVALID_SYSTEM_SERVICE;
+    return platform[code](args);
+}
+NTSTATUS (WINAPI *__wine_unix_call_dispatcher)(UINT64,UINT,UINT *)=unix_dispatch;
+__attribute__((noreturn)) void start(void)
+{
+    static struct { DWORD flags; WOW64_CONTEXT context; } cpu;
+    static struct { DWORD reserved[2],image_base,padding[3],process_heap; } peb32;
+    static struct {
+        NT_TIB32 tib;
+        DWORD environment,pid,tid,rpc,tls,peb,last_error;
+        BYTE reserved[0xc0-0x38];
+        DWORD syscall;
+        BYTE tail[0x1000-0xc4];
+    } teb32;
+    _Static_assert(offsetof(typeof(teb32),syscall)==0xc0,"TEB32.WOW32Reserved");
+    image=*(HMODULE *)((BYTE *)RtlGetCurrentPeb()+0x10);
+    const IMAGE_DOS_HEADER *dos=(void *)image;
+    const IMAGE_NT_HEADERS32 *nt=(void *)((BYTE *)image+dos->e_lfanew);
+    SIZE_T stack_size=nt->OptionalHeader.SizeOfStackReserve;
+    if (!stack_size) stack_size=65536;
+    stack_size=(stack_size+4095)&~(SIZE_T)4095;
+    SIZE_T size=stack_size+4096;
+    void *allocation=NULL;
+    HANDLE self=(HANDLE)(LONG_PTR)-1;
+    if (NtAllocateVirtualMemory(self,&allocation,0xffffffff,&size,MEM_RESERVE,PAGE_NOACCESS))
+        ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    void *stack=(BYTE *)allocation+4096;
+    if (NtAllocateVirtualMemory(self,&stack,0,&stack_size,MEM_COMMIT,PAGE_READWRITE))
+        ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    peb32.image_base=ptr32(image);
+    peb32.process_heap=ptr32(GetProcessHeap());
+    teb32.tib.ExceptionList=UINT32_MAX;
+    teb32.tib.StackBase=ptr32((BYTE *)stack+stack_size);
+    teb32.tib.StackLimit=ptr32(stack);
+    teb32.tib.Self=ptr32(&teb32);
+    teb32.peb=ptr32(&peb32);
+    teb32.pid=GetCurrentProcessId();
+    teb32.tid=GetCurrentThreadId();
+    teb32.syscall=ptr32(bop);
+    InitWowTeb(&teb32);
+    *(void **)((BYTE *)NtCurrentTeb()+0x1488)=&cpu;
+    cpu.context.Eip=ptr32(image)+nt->OptionalHeader.AddressOfEntryPoint;
+    cpu.context.Esp=teb32.tib.StackBase-4;
+    BTCpuSimulate();
+    ExitProcess(ERROR_BAD_EXE_FORMAT);
+}

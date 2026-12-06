@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480" role="img" aria-labelledby="title desc">
+  <title id="title">Execute runtime stack</title>
+  <desc id="desc">Inside process.wasm, kwemu decodes and executes guest instructions, and Wine NTDLL implements loader, heap, and virtual memory services. The process core dispatches guest API calls and translates guest addresses. A separate Wine server runs alongside the process module. JavaScript and the browser provide the host environment.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; text-anchor: middle; fill: #172536 }
+    .title { font-size: 19px; font-weight: 650 }
+    .detail { font-size: 15px }
+    .module { font-family: ui-monospace, monospace; font-size: 19px; font-weight: bold }
+  </style>
+
+  <rect x="4" y="4" width="792" height="66" rx="7" fill="#e3edfc"/>
+  <text x="400" y="31" class="title">Windows guest binaries</text>
+  <text x="400" y="54" class="detail">x86-64 or x86 EXE · Guest DLLs · WoW64 host for 32-bit apps</text>
+
+  <rect x="4" y="76" width="550" height="258" rx="7" fill="#cee8df"/>
+  <text x="279" y="104" class="module">process.wasm</text>
+  <text x="279" y="126" class="detail">One instance per guest thread</text>
+
+  <rect x="16" y="139" width="256" height="100" rx="5" fill="#f1faf6"/>
+  <text x="144" y="165" class="title">kwemu</text>
+  <text x="144" y="188" class="detail">x86 / x64 decode and execution</text>
+  <text x="144" y="209" class="detail">Interpreter · Wasm JIT</text>
+  <text x="144" y="230" class="detail">CPU registers · Per-CPU TLB</text>
+
+  <rect x="280" y="139" width="262" height="100" rx="5" fill="#f1faf6"/>
+  <text x="411" y="165" class="title">Wine NTDLL</text>
+  <text x="411" y="188" class="detail">Image relocation and import binding</text>
+  <text x="411" y="209" class="detail">Process heap</text>
+  <text x="411" y="230" class="detail">NT virtual memory services</text>
+
+  <rect x="16" y="247" width="526" height="76" rx="5" fill="#e1f2eb"/>
+  <text x="279" y="271" class="title">Process core</text>
+  <text x="279" y="294" class="detail">Dispatches guest API calls to Wine or host bindings</text>
+  <text x="279" y="315" class="detail">Guest page tables · Address translation · Permission checks</text>
+
+  <rect x="560" y="76" width="236" height="258" rx="7" fill="#cee8df"/>
+  <text x="678" y="104" class="module">process-server.wasm</text>
+  <text x="678" y="126" class="detail">One instance per process group</text>
+  <text x="678" y="193" class="title">Wine server</text>
+  <text x="678" y="221" class="detail">Processes and threads</text>
+  <text x="678" y="243" class="detail">Handles and waits</text>
+
+  <rect x="4" y="340" width="792" height="66" rx="7" fill="#e6e2f4"/>
+  <text x="400" y="367" class="title">JavaScript host bindings</text>
+  <text x="400" y="390" class="detail">PE loading · JIT module distribution · Worker messaging · Filesystem adapter</text>
+
+  <rect x="4" y="412" width="792" height="64" rx="7" fill="#dae0e7"/>
+  <text x="400" y="439" class="title">Browser runtime</text>
+  <text x="400" y="462" class="detail">WebAssembly engine · Web Workers · Shared 64-bit Wasm memory · Atomics</text>
+</svg>

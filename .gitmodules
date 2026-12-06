@@ -1,4 +1,3 @@
-[submodule "vendor/unkernel"]
-	path = vendor/unkernel
-	url = https://github.com/disjukr/unkernel.git
-	branch = integration/pr181-pr200
+[submodule "vendor/wine"]
+	path = vendor/wine
+	url = https://github.com/wine-mirror/wine.git

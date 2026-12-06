@@ -1,0 +1,349 @@
+timeout_t monotonic_counter(void) { return monotonic_time; }
+static session_shm_t display_session;
+session_shm_t *shared_session = &display_session;
+volatile void *alloc_shared_object(mem_size_t bytes)
+{
+    shared_object_t *obj=mem_alloc(offsetof(shared_object_t,shm)+bytes);
+    return obj ? &obj->shm : NULL;
+}
+void free_shared_object(volatile void *shm)
+{
+    if (shm) free((void *)CONTAINING_RECORD(shm,shared_object_t,shm));
+}
+struct obj_locator get_shared_object_locator(volatile void *shm)
+{
+    return (struct obj_locator){.offset=(uintptr_t)shm};
+}
+#include "wine-gui.inc"
+
+struct desktop *get_thread_desktop(struct thread *thread, unsigned int access)
+{
+    return display_desktop ? (struct desktop *)grab_object(display_desktop) : NULL;
+}
+static void dispose_input(struct object *obj)
+{
+    struct thread_input *in=(struct thread_input *)obj;
+    free_shared_object(in->shared);
+    empty_msg_list(&in->msg_list);
+    if (in->desktop->foreground_input==in) in->desktop->foreground_input=NULL;
+    release_object(in->desktop);
+}
+static void dispose_queue(struct object *obj)
+{
+    struct msg_queue *q=(struct msg_queue *)obj;
+    empty_msg_list(&q->msg_list[POST_MESSAGE]);
+    free_shared_object(q->shared);
+    if (q->sync) release_object(q->sync);
+    release_object(q->input);
+}
+static void dispose_window(struct object *obj)
+{
+    struct window *w=(struct window *)obj;
+    if (w->update_region) free_region(w->update_region);
+    free_shared_object(w->shared);
+}
+static void release_display_window(struct window *w)
+{
+    while(!list_empty(&w->children))
+        release_display_window(LIST_ENTRY(w->children.next,struct window,entry));
+    struct message *msg,*next;
+    struct msg_queue *q=w->thread->queue;
+    LIST_FOR_EACH_ENTRY_SAFE(msg,next,&q->msg_list[POST_MESSAGE],struct message,entry)
+        if (msg->win==w->handle) remove_queue_message(q,msg,POST_MESSAGE);
+    struct thread_input *input=q->input;
+    LIST_FOR_EACH_ENTRY_SAFE(msg,next,&input->msg_list,struct message,entry)
+        if (msg->win==w->handle) {
+            if (!msg->unique_id) msg->unique_id=get_unique_id();
+            release_hardware_message(q,msg->unique_id);
+        }
+    SHARED_WRITE_BEGIN(input->shared,input_shm_t) {
+        if (shared->focus==w->handle) shared->focus=0;
+        if (shared->active==w->handle) shared->active=0;
+    } SHARED_WRITE_END;
+    validate_whole_window(w);
+    list_remove(&w->entry);
+    free_user_handle(w->handle);
+    release_class(w->class);
+    if (w->parent) release_object(w->parent);
+    release_object(w->desktop);
+    w->thread->desktop_users--;
+    release_object(w);
+}
+static void gui_thread_cleanup(struct thread *thread)
+{
+    user_handle_t handle=0;
+    struct window *w;
+    while ((w=next_user_handle(&handle,NTUSER_OBJ_WINDOW)))
+        if (w->thread==thread) release_display_window(w);
+    if (thread->queue) { release_object(thread->queue); thread->queue=NULL; }
+}
+static int start_display(void)
+{
+    if (display_desktop) return 1;
+    struct desktop *desktop=alloc_object(&desktop_ops);
+    if (!desktop) return 0;
+    desktop->shared=alloc_shared_object(sizeof(*desktop->shared));
+    desktop->top_window=alloc_object(&window_ops);
+    if (!desktop->shared || !desktop->top_window) {
+        if (desktop->top_window) release_object(desktop->top_window);
+        free_shared_object(desktop->shared);
+        release_object(desktop);
+        return 0;
+    }
+    desktop->top_window->shared=alloc_shared_object(sizeof(window_shm_t));
+    if (!desktop->top_window->shared) {
+        release_object(desktop->top_window);
+        free_shared_object(desktop->shared);
+        release_object(desktop);
+        return 0;
+    }
+    desktop->top_window->shared->info.style.ws=WS_VISIBLE;
+    list_init(&desktop->hotkeys);
+    desktop->shared->cursor.clip=(struct rectangle){-32768,-32768,32768,32768};
+    desktop->top_window->parent=NULL;
+    desktop->top_window->desktop=desktop;
+    list_init(&desktop->top_window->children);
+    list_init(&desktop->top_window->unlinked);
+    display_desktop=desktop;
+    return 1;
+}
+/* Fixed request staging is safe on the single server worker. No guest address
+ * is dereferenced on the server. Only the client receives its wndproc back. */
+static struct { struct class_info info; WCHAR name[MAX_ATOM_LEN]; } class_request;
+EXPORT("classNameBuffer") WCHAR *class_name_buffer(void) { return class_request.name; }
+EXPORT("registerClass") unsigned register_class(unsigned tid,unsigned length,client_ptr_t proc)
+{
+    current=get_ptid_entry(tid);
+    if (!current || !proc || !length || length>MAX_ATOM_LEN) return 0;
+    class_request.info=(struct class_info){.wndproc=proc};
+    struct create_class_reply reply={0};
+    current->req_data=&class_request;
+    current->req.request_header.request_size=sizeof(class_request.info)+length*sizeof(WCHAR);
+    clear_error();
+    req_create_class(&(struct create_class_request){0},&reply);
+    current->req_data=NULL;
+    current->req.request_header.request_size=0;
+    return reply.atom;
+}
+EXPORT("openWindow") unsigned open_window(unsigned tid,unsigned width,unsigned height,unsigned length,atom_t atom,unsigned style,unsigned ex,user_handle_t owner)
+{
+    current=get_ptid_entry(tid);
+    if (!current || !width || !height || width>4096 || height>4096 || length>MAX_ATOM_LEN || !start_display()) return 0;
+    struct { struct window_info info; WCHAR name[MAX_ATOM_LEN]; } data={0};
+    data.info.style=(struct window_style){.ws=style,.ex=ex};
+    memcpy(data.name,class_request.name,length*sizeof(WCHAR));
+    current->req_data=&data;
+    current->req.request_header.request_size=sizeof(data.info)+length*sizeof(WCHAR);
+    struct create_window_reply reply={0};
+    clear_error();
+    req_create_window(&(struct create_window_request){.atom=atom,.owner=owner,.dpi=96,.scale={1,1}},&reply);
+    current->req_data=NULL;
+    current->req.request_header.request_size=0;
+    struct window *w=get_user_object(reply.handle,NTUSER_OBJ_WINDOW);
+    if (!w) return 0;
+    w->client_rect=w->surface_rect=w->window_rect=w->visible_rect=(struct rectangle){0,0,width,height};
+    link_window(w,WINPTR_TOP);
+    return w->handle;
+}
+EXPORT("postWindowMessage") int display_post(unsigned tid,unsigned hwnd,unsigned msg,unsigned wp,unsigned lp)
+{
+    current=get_ptid_entry(tid);
+    struct window *w=get_user_object(hwnd,NTUSER_OBJ_WINDOW);
+    if (!current || !w || w->thread!=current) return 0;
+    post_message(hwnd,msg,wp,lp);
+    return 1;
+}
+EXPORT("windowCommand") int window_command(unsigned tid,unsigned hwnd,unsigned op,unsigned arg)
+{
+    current=get_ptid_entry(tid);
+    if (op==GUI_GET_FOCUS && current && current->queue) {
+        result[0]=current->queue->input->shared->focus;
+        return 1;
+    }
+    if (op==GUI_POST_QUIT && current && current->queue) {
+        req_post_quit_message(&(struct post_quit_message_request){.exit_code=arg},NULL);
+        return 1;
+    }
+    struct window *w=get_user_object(hwnd,NTUSER_OBJ_WINDOW);
+    if (!current || !w || w->thread!=current) return 0;
+    switch (op) {
+    case GUI_RELEASE_WINDOW:
+        release_display_window(w);
+        return 1;
+    case GUI_INVALIDATE: {
+        if (!(w->shared->info.style.ws & WS_VISIBLE)) return 1;
+        struct region *r=create_empty_region();
+        if (!r) return 0;
+        set_region_rect(r,&w->client_rect);
+        set_update_region(w,r);
+        return 1;
+    }
+    case GUI_WINDOW_STYLE:
+        if(arg) {
+            SHARED_WRITE_BEGIN(w->shared,window_shm_t) {shared->info.style.ws=arg;} SHARED_WRITE_END;
+        }
+        result[0]=w->shared->info.style.ws;
+        return 1;
+    case GUI_SET_OWNER: {
+        struct set_window_owner_reply reply={0};
+        clear_error();
+        req_set_window_owner(&(struct set_window_owner_request){.handle=hwnd,.owner=arg},&reply);
+        return !get_error();
+    }
+    case GUI_GET_OWNER:
+        result[0]=w->owner;
+        return 1;
+    case GUI_POST_NULL:
+        post_message(hwnd,0,0,0);
+        return 1;
+    case GUI_CREATE_CHILD: {
+        struct window_info info={0};
+        info.style.ws=WS_VISIBLE|WS_CHILD;
+        info.id=HIWORD(arg);
+        current->req_data=&info;
+        current->req.request_header.request_size=sizeof(info);
+        struct create_window_reply reply={0};
+        clear_error();
+        req_create_window(&(struct create_window_request){.parent=hwnd,.atom=LOWORD(arg),.dpi=96,.scale={1,1}},&reply);
+        current->req_data=NULL;
+        current->req.request_header.request_size=0;
+        struct window *child=get_user_object(reply.handle,NTUSER_OBJ_WINDOW);
+        if(!child)return 0;
+        link_window(child,WINPTR_TOP);
+        result[0]=reply.handle;
+        return 1;
+    }
+    case GUI_REQUEST_RESIZE:
+    case GUI_REQUEST_MAXIMIZE:
+        post_message(hwnd,0x80000001,op==GUI_REQUEST_MAXIMIZE ? SIZE_MAXIMIZED : SIZE_RESTORED,arg);
+        return 1;
+    case GUI_RESIZE: {
+        unsigned width=LOWORD(arg), height=HIWORD(arg);
+        if (!width || !height || width>4096 || height>4096) return 0;
+        w->client_rect=w->surface_rect=w->visible_rect=w->window_rect=(struct rectangle){0,0,width,height};
+        return 1;
+    }
+    case GUI_SHOW:
+        SHARED_WRITE_BEGIN(w->shared,window_shm_t) {shared->info.style.ws |= WS_VISIBLE;} SHARED_WRITE_END;
+        return 1;
+    case GUI_HIDE:
+        SHARED_WRITE_BEGIN(w->shared,window_shm_t) {shared->info.style.ws &= ~WS_VISIBLE;} SHARED_WRITE_END;
+        validate_whole_window(w);
+        return 1;
+    case GUI_CLIENT_RECT:
+        result[0]=w->client_rect.right;result[1]=w->client_rect.bottom;return 1;
+    case GUI_BEGIN_PAINT:
+        validate_whole_window(w);
+        result[0]=w->client_rect.right;
+        result[1]=w->client_rect.bottom;
+        return 1;
+    case GUI_GET_WNDPROC:
+        result[0]=(unsigned)w->shared->info.wndproc;
+        result[1]=(unsigned)(w->shared->info.wndproc>>32);
+        return 1;
+    case GUI_ACTIVATE:
+    case GUI_HOST_ACTIVATE:
+    case GUI_HOST_DEACTIVATE: {
+        const unsigned target=op==GUI_HOST_DEACTIVATE ? 0 : hwnd;
+        if (!target && current->queue->input->shared->focus!=hwnd) return 1;
+        struct set_active_window_reply active={0};
+        struct set_focus_window_reply focus={0};
+        clear_error();
+        if (target) set_foreground_input(w->desktop,current->process,current->queue->input);
+        req_set_active_window(&(struct set_active_window_request){.handle=target},&active);
+        req_set_focus_window(&(struct set_focus_window_request){.handle=target},&focus);
+        if (!get_error() && op!=GUI_ACTIVATE && active.previous!=target) {
+            if (active.previous) post_message(active.previous,WM_ACTIVATE,WA_INACTIVE,target);
+            if (target) post_message(target,WM_ACTIVATE,WA_ACTIVE,active.previous);
+        }
+        if (!get_error() && op!=GUI_ACTIVATE && focus.previous!=target) {
+            if (focus.previous) post_message(focus.previous,WM_KILLFOCUS,target,0);
+            if (target) post_message(target,WM_SETFOCUS,focus.previous,0);
+        }
+        result[0]=focus.previous;
+        return !get_error();
+    }
+    case GUI_MENU_COMMAND:
+        post_message(hwnd,WM_COMMAND,LOWORD(arg),0);
+        return 1;
+    case GUI_CLOSE:
+        post_message(hwnd,WM_CLOSE,0,0);
+        return 1;
+    }
+    return 0;
+}
+/* Native drivers report an HWND for a pointer surface; keyboard events have
+ * no target HWND. Wine routes them through the desktop foreground input. */
+EXPORT("pointerInput") int pointer_input(unsigned tid,unsigned hwnd,int x,int y,int down)
+{
+    struct window *w=get_user_object(hwnd,NTUSER_OBJ_WINDOW);
+    if (!w || !w->thread || w->thread->id!=tid) return 0;
+    current=w->thread;
+    struct send_hardware_message_request req={.win=hwnd,.input.type=INPUT_MOUSE};
+    req.input.mouse.x=x; req.input.mouse.y=y;
+    req.input.mouse.flags=MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_MOVE|
+        (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+    struct send_hardware_message_reply reply;
+    clear_error();
+    req_send_hardware_message(&req,&reply);
+    return !get_error();
+}
+EXPORT("keyboardInput") int keyboard_input(unsigned vk,unsigned scan,unsigned flags)
+{
+    if (!display_desktop || !display_desktop->foreground_input || !vk || vk>255) return 0;
+    struct thread *t=get_window_thread(display_desktop->foreground_input->shared->focus);
+    if (!t) return 0;
+    current=t;
+    struct send_hardware_message_request req={.input.type=INPUT_KEYBOARD};
+    req.input.kbd.vkey=vk; req.input.kbd.scan=scan; req.input.kbd.flags=flags;
+    struct send_hardware_message_reply reply;
+    clear_error();
+    req_send_hardware_message(&req,&reply);
+    release_object(t);
+    return !get_error();
+}
+static unsigned read_message(unsigned tid,unsigned flags)
+{
+    current=get_ptid_entry(tid);
+    if (!current || !current->queue) return 0;
+    struct get_message_reply reply={0};
+    clear_error();
+    req_get_message(&(struct get_message_request){.flags=flags,.get_last=~0u,
+                    .wake_mask=QS_ALLINPUT,.changed_mask=QS_ALLINPUT},&reply);
+    if (get_error()) return 0;
+    if (reply.type==MSG_HARDWARE) {
+        if(flags&PM_REMOVE) req_accept_hardware_message(&(struct accept_hardware_message_request){.hw_id=hardware_reply.hw_id},NULL);
+        if (reply.msg>=WM_MOUSEFIRST && reply.msg<=WM_MOUSELAST)
+            reply.lparam=MAKELONG(reply.x,reply.y);
+    }
+    result[0]=reply.msg; result[1]=reply.win; result[2]=reply.wparam; result[3]=reply.lparam;
+    return 1;
+}
+
+
+/* Block the calling Windows thread on its Wine message queue. The existing
+ * server wait transport delivers the completion to the worker mailbox. */
+static unsigned worker_wait(unsigned handle,unsigned count,unsigned ms);
+EXPORT("waitMessage") unsigned wait_message(unsigned tid)
+{
+    current=get_ptid_entry(tid);
+    if (!current || !current->queue) return STATUS_INVALID_HANDLE;
+    struct set_queue_mask_reply reply;
+    req_set_queue_mask(&(struct set_queue_mask_request){.wake_mask=QS_ALLINPUT,.changed_mask=QS_ALLINPUT},&reply);
+    obj_handle_t handle=alloc_handle_no_access_check(current->process,current->queue,SYNCHRONIZE,0);
+    if (!handle) return get_error();
+    unsigned status=worker_wait(handle,1,INFINITE);
+    close_handle(current->process,handle);
+    return status;
+}
+
+EXPORT("nextMessage") unsigned next_message(unsigned tid) { return read_message(tid,PM_REMOVE); }
+EXPORT("peekMessage") unsigned peek_message(unsigned tid,unsigned flags) { return read_message(tid,flags&PM_REMOVE); }
+
+EXPORT("inputKeyState") const void *input_key_state(unsigned tid)
+{
+    struct thread *thread=get_ptid_entry(tid);
+    if (!thread || !thread->queue) return NULL;
+    sync_input_keystate(thread->queue->input);
+    return (const void *)thread->queue->input->shared->keystate;
+}

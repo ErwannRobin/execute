@@ -1,0 +1,121 @@
+#define _KERNEL32_
+#define DECLSPEC_HOTPATCH
+#include <windows.h>
+#include <ntstatus.h>
+#include <intrin.h>
+#include "nls.inc"
+
+#define TRACE(...) ((void)0)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))
+typedef struct { ULONG_PTR Type, Name; WORD Language; } LDR_RESOURCE_INFO;
+__declspec(dllimport) void *WINAPI RtlGetCurrentPeb(void);
+__declspec(dllimport) ULONG WINAPI RtlNtStatusToDosErrorNoTeb(NTSTATUS);
+
+static void resource_error(DWORD code) { __writegsdword(0x68,code); }
+static size_t wide_length(const WCHAR *s) { const WCHAR *p=s; while (*p) ++p; return p-s; }
+static int wide_compare(const WCHAR *a,const WCHAR *b,size_t n)
+{
+    for (size_t i=0;i<n;++i) {
+        if (a[i]!=b[i]) return (int)a[i]-(int)b[i];
+        if (!a[i]) break;
+    }
+    return 0;
+}
+#define wcslen wide_length
+#define wcsncmp wide_compare
+static ULONG get_resource_lcids(LANGID *list,ULONG count,LANGID lang)
+{
+    list[0]=lang;
+    list[1]=MAKELANGID(PRIMARYLANGID(lang),SUBLANG_NEUTRAL);
+    list[2]=RESOURCE_LANG;
+    return lang ? 2 : 3;
+}
+static HMODULE main_image(void) { return *(HMODULE *)((BYTE *)RtlGetCurrentPeb()+0x10); }
+#define GetModuleHandleW(unused) main_image()
+static IMAGE_NT_HEADERS *RtlImageNtHeader(HMODULE mod)
+{
+    IMAGE_DOS_HEADER *dos=(void *)mod;
+    if (!dos || dos->e_magic!=IMAGE_DOS_SIGNATURE) return NULL;
+    IMAGE_NT_HEADERS *nt=(void *)((BYTE *)mod+dos->e_lfanew);
+    return nt->Signature==IMAGE_NT_SIGNATURE ? nt : NULL;
+}
+static NTSTATUS LdrAccessResource(HMODULE module,const IMAGE_RESOURCE_DATA_ENTRY *entry,void **data,ULONG *size)
+{
+    if (!entry || !module) return STATUS_RESOURCE_DATA_NOT_FOUND;
+    if (data) *data=(BYTE *)module+entry->OffsetToData;
+    if (size) *size=entry->Size;
+    return STATUS_SUCCESS;
+}
+static BOOL set_ntstatus(NTSTATUS status)
+{
+    if (status) resource_error(RtlNtStatusToDosErrorNoTeb(status));
+    return !status;
+}
+#include "wine-functions.inc"
+
+UINT WINAPI GetACP(void) { return ANSI_CP; }
+int WINAPI MultiByteToWideChar(UINT cp,DWORD flags,LPCCH src,int len,LPWSTR dst,int capacity)
+{
+    if ((cp!=CP_ACP && cp!=ANSI_CP) || flags || !src || !len || len < -1 || capacity<0 || (capacity && !dst)) {
+        resource_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (len==-1) { len=1; while (src[len-1]) ++len; }
+    CPTABLEINFO info;
+    init_codepage_table(ansi_table,&info);
+    unsigned need=cp_mbstowcs_size(&info,src,len);
+    if (!capacity) return need;
+    if ((unsigned)capacity<need) { resource_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return cp_mbstowcs(&info,dst,capacity,src,len);
+}
+static LPWSTR resource_name(const void *name,BOOL ansi)
+{
+    if (IS_INTRESOURCE(name)) return (LPWSTR)name;
+    int len=ansi ? MultiByteToWideChar(CP_ACP,0,name,-1,NULL,0) : (int)wide_length(name)+1;
+    WCHAR *buf=HeapAlloc(GetProcessHeap(),0,len*sizeof(WCHAR));
+    if (!buf) return NULL;
+    if (ansi) MultiByteToWideChar(CP_ACP,0,name,-1,buf,len);
+    else for (int i=0;i<len;++i) buf[i]=((LPCWSTR)name)[i];
+    if (buf[0]=='#') {
+        unsigned id=0;
+        for (int i=1;i<len-1;++i) {
+            if (buf[i]<'0' || buf[i]>'9' || (id=id*10+buf[i]-'0')>65535) { id=0; break; }
+        }
+        HeapFree(GetProcessHeap(),0,buf);
+        return MAKEINTRESOURCEW(id);
+    }
+    for (int i=0;i<len;++i) buf[i]=casemap(upper,buf[i]);
+    return buf;
+}
+static HRSRC find_resource(HMODULE module,const void *type,const void *name,WORD lang,BOOL ansi)
+{
+    WCHAR *t=resource_name(type,ansi),*n=resource_name(name,ansi);
+    const void *entry=NULL;
+    LDR_RESOURCE_INFO info={(ULONG_PTR)t,(ULONG_PTR)n,lang};
+    NTSTATUS status=find_entry(module ? module : main_image(),&info,3,&entry,FALSE);
+    if (!IS_INTRESOURCE(t)) HeapFree(GetProcessHeap(),0,t);
+    if (!IS_INTRESOURCE(n)) HeapFree(GetProcessHeap(),0,n);
+    return set_ntstatus(status) ? (HRSRC)entry : NULL;
+}
+HRSRC WINAPI FindResourceExA(HMODULE m,LPCSTR t,LPCSTR n,WORD lang) { return find_resource(m,t,n,lang,TRUE); }
+HRSRC WINAPI FindResourceExW(HMODULE m,LPCWSTR t,LPCWSTR n,WORD lang) { return find_resource(m,t,n,lang,FALSE); }
+void *memcpy(void *dst,const void *src,size_t n)
+{
+    for (size_t i=0;i<n;++i) ((BYTE *)dst)[i]=((const BYTE *)src)[i];
+    return dst;
+}
+
+int WINAPI WideCharToMultiByte(UINT cp,DWORD flags,LPCWCH src,int len,LPSTR dst,int capacity,
+                               LPCCH fallback,LPBOOL used)
+{
+    if ((cp && cp!=ANSI_CP) || flags || !src || !len || len < -1 || capacity<0 || (capacity && !dst) || fallback) {
+        resource_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (len==-1) len=wide_length(src)+1;
+    CPTABLEINFO info;
+    init_codepage_table(ansi_table,&info);
+    unsigned need=cp_wcstombs_size(&info,src,len);
+    if (!capacity) return need;
+    if ((unsigned)capacity<need) { resource_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (used) *used=FALSE;
+    return cp_wcstombs(&info,dst,capacity,src,len);
+}

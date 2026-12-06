@@ -1,0 +1,708 @@
+.execute-desktop {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 50px;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font:
+    14px/1.4 "Segoe UI",
+    system-ui,
+    sans-serif;
+  color: #17263a;
+  color-scheme: light;
+  background: transparent;
+}
+.execute-desktop *,
+.execute-window * {
+  box-sizing: border-box;
+}
+.execute-workarea {
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+  min-height: 0;
+}
+.execute-desktop button,
+.execute-window button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+  background: transparent;
+}
+.execute-desktop :focus-visible:not(canvas):not(.execute-window),
+.execute-window summary:focus-visible {
+  outline: 2px solid #075fb1;
+  outline-offset: -2px;
+}
+.execute-shortcut {
+  position: absolute;
+  width: 86px;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 6px 2px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: white;
+  text-shadow: 0 1px 3px #152943;
+  text-align: center;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: none;
+  touch-action: none;
+}
+.execute-shortcut:hover,
+.execute-shortcut[data-selected="true"] {
+  background: #d7ecff36;
+  border-color: #e7f7ff66;
+}
+.execute-shortcut input {
+  width: 100%;
+  position: absolute;
+  bottom: 0;
+}
+.execute-app-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  vertical-align: middle;
+}
+.execute-app-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.execute-app-icon i {
+  width: 80%;
+  height: 75%;
+  border-radius: 4px;
+  border: 2px solid #e4f4ff;
+  border-top: 6px solid #e4f4ff;
+  background: linear-gradient(135deg, #35adf8, #2052bb);
+  box-shadow: 0 2px 4px #173e6740;
+}
+.execute-taskbar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: #eff6ffea;
+  border-top: 1px solid #fff9;
+  z-index: 2;
+  padding: 3px 12px;
+}
+.execute-tasks,
+.execute-tray {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.execute-tasks {
+  min-width: 0;
+  overflow-x: auto;
+}
+.execute-taskbar button {
+  position: relative;
+  border-radius: 5px;
+  padding: 5px;
+  height: 40px;
+  min-width: 40px;
+}
+.execute-taskbar button:hover,
+.execute-task[data-active] {
+  background: #fff9;
+}
+.execute-task::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  left: 40%;
+  width: 20%;
+  height: 3px;
+  background: #8898a9;
+  border-radius: 3px;
+}
+.execute-task[data-active]::after {
+  background: #006dc7;
+}
+.execute-taskbar .execute-add {
+  font-size: 24px;
+  color: #0869bb;
+}
+.execute-tray {
+  position: absolute;
+  right: 10px;
+}
+.execute-tray .execute-app-icon {
+  width: 18px;
+  height: 18px;
+}
+.execute-window {
+  position: relative;
+  display: block;
+  width: calc(var(--client-width) + 2px);
+  box-sizing: border-box;
+  border: 1px solid #969faa;
+  border-radius: 9px;
+  background: #f5f7fa;
+  color: #17263a;
+  box-shadow: 0 8px 32px #0e244547;
+  font:
+    13px/1.35 "Segoe UI",
+    system-ui,
+    sans-serif;
+}
+.execute-workarea > .execute-window {
+  position: absolute;
+}
+.execute-window[hidden] {
+  display: none;
+}
+.execute-caption {
+  border-radius: 8px 8px 0 0;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+.execute-caption .execute-app-icon {
+  flex: 0 0 16px;
+  grid-template: 16px / 16px;
+  width: 16px;
+  height: 16px;
+  margin-left: 10px;
+}
+.execute-caption .execute-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.execute-caption button {
+  align-self: stretch;
+  flex: 0 0 46px;
+  position: relative;
+  padding: 0;
+}
+.execute-caption button:hover {
+  background: #dfe6ee;
+}
+.execute-caption button:last-child {
+  border-radius: 0 8px 0 0;
+}
+.execute-caption button:last-child:hover {
+  background: #c42b1c;
+  color: white;
+}
+.execute-window canvas {
+  display: block;
+  border-radius: 0 0 7px 7px;
+  touch-action: none;
+  outline: none;
+}
+.execute-window nav {
+  display: flex;
+  gap: 1px;
+  padding: 1px 4px;
+}
+.execute-window nav details {
+  position: relative;
+}
+.execute-window summary {
+  list-style: none;
+  padding: 3px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.execute-window summary:hover,
+.execute-window details[open] > summary {
+  background: #e0e7ef;
+}
+.execute-window details[open] > div,
+.execute-popup {
+  padding: 5px;
+  background: #f8fafffa;
+  border: 1px solid #c2ccd7;
+  border-radius: 8px;
+  box-shadow: 0 6px 18px #25395638;
+}
+.execute-window details[open] > div {
+  position: absolute;
+  z-index: 1;
+  display: grid;
+  min-width: 145px;
+  white-space: nowrap;
+}
+.execute-window details details[open] > div {
+  left: 100%;
+  top: 0;
+}
+.execute-window nav button,
+.execute-popup button {
+  display: block;
+  padding: 5px 9px;
+  text-align: left;
+  border-radius: 4px;
+}
+.execute-window nav button:hover,
+.execute-popup button:hover {
+  background: #e4eaf0;
+}
+.execute-popup {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  width: min(200px, 100%);
+  max-height: 100%;
+  overflow: auto;
+}
+.execute-popup hr,
+.execute-window nav hr {
+  border: 0;
+  border-top: 1px solid #d4dce5;
+  width: 100%;
+}
+.execute-window button:disabled,
+.execute-popup button:disabled {
+  opacity: 0.45;
+}
+/* Border hit areas straddle the frame so client pixels remain usable. */
+.execute-window > [data-resize-edge] {
+  display: none;
+  position: absolute;
+  touch-action: none;
+}
+.execute-window[data-resizable]:not([data-maximized]) > [data-resize-edge] {
+  display: block;
+}
+.execute-window > [data-resize-edge="n"],
+.execute-window > [data-resize-edge="s"] {
+  left: 5px;
+  right: 5px;
+  height: 6px;
+  cursor: ns-resize;
+}
+.execute-window > [data-resize-edge="w"],
+.execute-window > [data-resize-edge="e"] {
+  top: 5px;
+  bottom: 5px;
+  width: 6px;
+  cursor: ew-resize;
+}
+.execute-window > [data-resize-edge="n"] {
+  top: -3px;
+}
+.execute-window > [data-resize-edge="s"] {
+  bottom: -3px;
+}
+.execute-window > [data-resize-edge="w"] {
+  left: -3px;
+}
+.execute-window > [data-resize-edge="e"] {
+  right: -3px;
+}
+.execute-window > [data-resize-edge="nw"],
+.execute-window > [data-resize-edge="ne"],
+.execute-window > [data-resize-edge="sw"],
+.execute-window > [data-resize-edge="se"] {
+  width: 9px;
+  height: 9px;
+}
+.execute-window > [data-resize-edge="nw"] {
+  top: -3px;
+  left: -3px;
+  cursor: nwse-resize;
+}
+.execute-window > [data-resize-edge="ne"] {
+  top: -3px;
+  right: -3px;
+  cursor: nesw-resize;
+}
+.execute-window > [data-resize-edge="sw"] {
+  bottom: -3px;
+  left: -3px;
+  cursor: nesw-resize;
+}
+.execute-window > [data-resize-edge="se"] {
+  bottom: -3px;
+  right: -3px;
+  cursor: nwse-resize;
+}
+.execute-window nav details > div > button,
+.execute-window nav details > div > details > summary {
+  position: relative;
+  padding: 5px 27px;
+}
+.execute-window nav details > div > details > summary::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 1px 1px 0 0;
+  transform: translateY(-50%) rotate(45deg);
+}
+.execute-window nav [data-checked="true"]::before {
+  content: "✓";
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.execute-window nav [data-checked="true"][data-radio="true"]::before {
+  content: "●";
+}
+.execute-window nav [aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+@media (max-width: 600px) {
+  .execute-taskbar {
+    justify-content: space-between;
+  }
+  .execute-tray {
+    position: static;
+  }
+}
+
+.execute-workarea > .execute-window[data-maximized]:not([hidden]) {
+  inset: 0;
+  width: auto;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+}
+.execute-window[data-maximized] > canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border-radius: 0;
+}
+
+.execute-caption[hidden],
+.execute-caption .execute-app-icon[hidden],
+.execute-caption button[hidden] {
+  display: none;
+}
+.execute-caption button::before,
+.execute-caption button::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.execute-caption [data-control="minimize"]::before {
+  content: "";
+  width: 10px;
+  border-top: 1px solid;
+}
+.execute-caption [data-control="maximize"]::before,
+.execute-caption [data-control="restore"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border: 1px solid;
+  border-radius: 2px;
+}
+.execute-caption [data-control="restore"]::before {
+  width: 8px;
+  height: 8px;
+  margin: 1px 0 0 -1px;
+}
+.execute-caption [data-control="restore"]::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  margin: -1px 0 0 1px;
+  border: 1px solid;
+  border-radius: 2px;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 75% 100%, 75% 25%, 0 25%);
+}
+.execute-caption [data-control="close"]::before,
+.execute-caption [data-control="close"]::after {
+  content: "";
+  width: 13px;
+  height: 1px;
+  background: currentColor;
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+.execute-caption [data-control="close"]::after {
+  transform: translate(-50%, -50%) rotate(-45deg);
+}
+@font-face {
+  font-family: ExecuteCaption;
+  src: local("Segoe Fluent Icons");
+}
+.execute-native-glyphs [data-control="minimize"] {
+  --glyph: "\e921";
+}
+.execute-native-glyphs [data-control="maximize"] {
+  --glyph: "\e922";
+}
+.execute-native-glyphs [data-control="restore"] {
+  --glyph: "\e923";
+}
+.execute-native-glyphs [data-control="close"] {
+  --glyph: "\e8bb";
+}
+.execute-caption.execute-native-glyphs button[data-control]::before {
+  content: var(--glyph);
+  font: 10px/1 ExecuteCaption;
+  width: auto;
+  height: auto;
+  border: 0;
+  margin: 0;
+  background: none;
+  transform: translate(-50%, -50%);
+}
+.execute-caption.execute-native-glyphs button[data-control]::after {
+  content: none;
+}
+
+.execute-window:focus {
+  outline: none;
+}
+.execute-window:not([data-active]) {
+  background: #f1f2f4;
+  border-color: #b6bec6;
+  box-shadow: 0 3px 12px #0e24451c;
+}
+.execute-window:not([data-active]) .execute-caption,
+.execute-window:not([data-active]) nav {
+  color: #69737d;
+}
+.execute-window:not([data-active]) .execute-caption .execute-app-icon {
+  opacity: 0.55;
+}
+.execute-task[data-stacked] {
+  isolation: isolate;
+  background: #e6edf5;
+  box-shadow:
+    2px 2px 0 -1px #a4b4c6,
+    4px 4px 0 -1px #d3dfec;
+  margin-right: 4px;
+}
+.execute-task[data-stacked][data-active] {
+  background: #f9fcff;
+}
+
+.execute-window[data-maximized] .execute-caption,
+.execute-window[data-maximized] .execute-caption button[data-control="close"] {
+  border-radius: 0;
+}
+.execute-workarea[data-peeking] > .execute-window:not([data-peek]) {
+  opacity: 0;
+  pointer-events: none;
+}
+.execute-workarea > .execute-window[data-peek][hidden] {
+  display: block;
+}
+.execute-workarea > .execute-window[data-peek][hidden][data-maximized] {
+  display: flex;
+  inset: 0;
+  width: auto;
+  flex-direction: column;
+  border-radius: 0;
+}
+.execute-previews {
+  --width: min(var(--preview-width), calc(100% - 16px));
+  position: absolute;
+  z-index: 3;
+  bottom: 56px;
+  width: var(--width);
+  left: clamp(
+    8px,
+    calc(var(--anchor) - var(--width) / 2),
+    calc(100% - var(--width) - 8px)
+  );
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  overflow-x: auto;
+  background: #f5f8fbea;
+  backdrop-filter: blur(22px);
+  border: 1px solid #c2ccd7;
+  border-radius: 9px;
+  box-shadow: 0 6px 20px #1a304738;
+}
+.execute-thumbnail {
+  position: relative;
+  flex: 1 0 min(192px, 100%);
+  min-width: 0;
+  border-radius: 6px;
+}
+.execute-thumbnail:hover,
+.execute-thumbnail:focus-within {
+  background: #dfe9f4;
+}
+.execute-thumbnail-select {
+  display: block;
+  width: 100%;
+  padding: 5px 6px 7px;
+  text-align: left;
+}
+.execute-thumbnail-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 24px;
+  height: 26px;
+  font-size: 12px;
+}
+.execute-thumbnail-title .execute-app-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.execute-thumbnail-title > :last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.execute-thumbnail-image {
+  display: grid;
+  place-items: center;
+  height: 112px;
+  overflow: hidden;
+}
+.execute-thumbnail-image canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.execute-thumbnail-close {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  opacity: 0;
+  font-size: 17px;
+}
+.execute-thumbnail:hover .execute-thumbnail-close,
+.execute-thumbnail:focus-within .execute-thumbnail-close {
+  opacity: 1;
+}
+.execute-thumbnail .execute-thumbnail-close:hover {
+  background: #c42b1c;
+  color: white;
+}
+
+.execute-snap-preview {
+  position: absolute;
+  inset: 2px;
+  pointer-events: none;
+  border: 1px solid #ffffffa6;
+  border-radius: 8px;
+  background: #b6d7f439;
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 0 0 1px #69849a40;
+  animation: execute-snap-in 250ms cubic-bezier(0, 0, 0, 1);
+}
+@keyframes execute-snap-in {
+  from {
+    inset: var(--snap-inset);
+    opacity: 0;
+  }
+}
+.execute-tasks {
+  gap: 0;
+}
+.execute-task-slot {
+  flex: 0 0 auto;
+  width: 44px;
+  padding-left: 4px;
+  animation: execute-slot-in 100ms cubic-bezier(0.55, 0.55, 0, 1);
+}
+.execute-task-slot:has([data-stacked]) {
+  width: 48px;
+}
+.execute-task-slot > button {
+  /* Reserve the final slot before revealing the icon so its rise is vertical. */
+  animation: execute-icon-in 167ms cubic-bezier(0, 0, 0, 1) 100ms backwards;
+}
+.execute-task-slot[data-leaving] {
+  animation: execute-slot-out 167ms cubic-bezier(0.55, 0.55, 0, 1) forwards;
+  pointer-events: none;
+}
+.execute-task-slot[data-leaving] > button {
+  animation: execute-icon-out 167ms cubic-bezier(0, 0, 0, 1) forwards;
+}
+@keyframes execute-slot-in {
+  from {
+    width: 0;
+    padding-left: 0;
+  }
+}
+@keyframes execute-slot-out {
+  to {
+    width: 0;
+    padding-left: 0;
+  }
+}
+@keyframes execute-icon-in {
+  from {
+    translate: 0 100%;
+    opacity: 0;
+  }
+}
+@keyframes execute-icon-out {
+  to {
+    translate: 0 100%;
+    opacity: 0;
+  }
+}
+.execute-previews {
+  z-index: 1;
+  clip-path: inset(-24px);
+  transition:
+    left 167ms cubic-bezier(0.55, 0.55, 0, 1),
+    width 167ms cubic-bezier(0.55, 0.55, 0, 1);
+  animation: execute-flyout-in 250ms cubic-bezier(0, 0, 0, 1);
+}
+.execute-previews[data-leaving] {
+  pointer-events: none;
+  animation: execute-flyout-out 167ms cubic-bezier(1, 0, 1, 1) forwards;
+}
+@keyframes execute-flyout-in {
+  from {
+    translate: 0 calc(100% + 6px);
+    clip-path: inset(0 0 100%);
+    opacity: 0;
+  }
+}
+@keyframes execute-flyout-out {
+  to {
+    translate: 0 calc(100% + 6px);
+    clip-path: inset(0 0 100%);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .execute-snap-preview,
+  .execute-task-slot,
+  .execute-task-slot > button,
+  .execute-task-slot[data-leaving],
+  .execute-task-slot[data-leaving] > button,
+  .execute-previews,
+  .execute-previews[data-leaving] {
+    transition-duration: 0s;
+    animation-delay: 0s;
+    animation-duration: 1ms;
+  }
+}

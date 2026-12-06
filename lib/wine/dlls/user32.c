@@ -1,0 +1,303 @@
+#define _USER32_
+#define DECLSPEC_HOTPATCH
+#define COLOR_MAX COLOR_MENUBAR
+#include <windows.h>
+#include "../../process/process-services.h"
+#include "menu-port.h"
+
+#ifdef _WIN64
+__declspec(dllimport) unsigned SurfaceOpen(LPCWSTR,int,int,LPCWSTR,HMENU,DWORD,DWORD,HWND,int,int);
+#else
+unsigned SurfaceOpen(LPCWSTR,int,int,LPCWSTR,HMENU,DWORD,DWORD,HWND,int,int);
+#endif
+__declspec(dllimport) unsigned RegisterDisplayClass(LPCWSTR,WNDPROC);
+__declspec(dllimport) unsigned GuiRequest(HWND hwnd,unsigned op,unsigned arg,unsigned *reply);
+__declspec(dllimport) void SurfacePresent(HWND,void *,SIZE_T);
+__declspec(dllimport) HDC DisplayDC(HWND,int,int,HMENU);
+__declspec(dllimport) HDC DisplayWindowDC(HWND);
+__declspec(dllimport) void *DisplayBits(HDC);
+__declspec(dllimport) HMENU DisplayFreeDC(HDC);
+
+int WINAPI GetSystemMetrics(int index)
+{
+    switch (index) {
+    case SM_CXSCREEN:
+    case SM_CYSCREEN:
+        return GuiRequest(NULL,GUI_SCREEN_DIMENSION,index==SM_CYSCREEN,NULL);
+    case SM_CXFRAME:
+    case SM_CYFRAME: return 4;
+    case SM_CYCAPTION: return 34;
+    case SM_CYMENU: return 19;
+    default: return 0;
+    }
+}
+
+static struct display_menu_item *find_item(HMENU m,UINT id,UINT flags)
+{
+    struct display_menu *menu=(void *)m;
+    unsigned pos=0;
+    for(struct display_menu_item *i=menu?menu->first:NULL;i;i=i->next,++pos) {
+        if(flags&MF_BYPOSITION){if(id==pos)return i;}
+        else {
+            if(!i->submenu && id==i->id)return i;
+            struct display_menu_item *found=find_item(i->submenu,id,flags);
+            if(found)return found;
+        }
+    }
+    return NULL;
+}
+DWORD WINAPI CheckMenuItem(HMENU m,UINT id,UINT flags) {
+    struct display_menu_item *i=find_item(m,id,flags);if(!i)return -1;
+    UINT old=i->flags&MF_CHECKED;
+    if (old!=(flags&MF_CHECKED)) {
+        i->flags=(i->flags&~MF_CHECKED)|(flags&MF_CHECKED);
+        GuiRequest(NULL,GUI_MENU_ITEM_STATE,i->flags,(unsigned *)i);
+    }
+    return old;
+}
+BOOL WINAPI EnableMenuItem(HMENU m,UINT id,UINT flags) {
+    struct display_menu_item *i=find_item(m,id,flags);if(!i)return -1;
+    UINT old=i->flags&3;
+    if (old!=(flags&3)) {
+        i->flags=(i->flags&~3)|(flags&3);
+        GuiRequest(NULL,GUI_MENU_ITEM_STATE,i->flags,(unsigned *)i);
+    }
+    return old;
+}
+
+static ATOM register_window_class(LPCWSTR name,WNDPROC proc,HICON small,HICON large)
+{
+    ATOM atom=RegisterDisplayClass(name,proc);
+    if (atom && (small || large)) {
+        UINT64 a=(UINT_PTR)small,b=(UINT_PTR)large;
+        unsigned fields[]={(unsigned)a,(unsigned)(a>>32),(unsigned)b,(unsigned)(b>>32)};
+        GuiRequest(NULL,GUI_CLASS_ICON,atom,fields);
+    }
+    return atom;
+}
+ATOM WINAPI RegisterClassExW(const WNDCLASSEXW *wc)
+{
+    if (!wc || wc->cbSize!=sizeof(*wc) || !wc->lpfnWndProc || wc->cbClsExtra || wc->cbWndExtra) return 0;
+    return register_window_class(wc->lpszClassName,wc->lpfnWndProc,wc->hIconSm,wc->hIcon);
+}
+ATOM WINAPI RegisterClassExA(const WNDCLASSEXA *wc)
+{
+    WCHAR name[256];
+    if (!wc || wc->cbSize!=sizeof(*wc) || !wc->lpfnWndProc || wc->cbClsExtra || wc->cbWndExtra ||
+        !MultiByteToWideChar(CP_ACP,0,wc->lpszClassName,-1,name,ARRAY_SIZE(name))) return 0;
+    return register_window_class(name,wc->lpfnWndProc,wc->hIconSm,wc->hIcon);
+}
+static HICON resource_icon(HINSTANCE module,HRSRC group)
+{
+    if (!group) return NULL;
+    const BYTE *dir=LockResource(LoadResource(module,group));
+    DWORD size=SizeofResource(module,group);
+    if (!dir || size<20 || *(const WORD *)(dir+4)==0) return NULL;
+    const BYTE *entry=dir+6;
+    HRSRC image=FindResourceW(module,MAKEINTRESOURCEW(*(const WORD *)(entry+12)),MAKEINTRESOURCEW(3));
+    if(image) {
+        UINT_PTR bits=(UINT_PTR)LockResource(LoadResource(module,image));
+        UINT64 handle=(UINT_PTR)group;
+        unsigned fields[]={(unsigned)handle,(unsigned)(handle>>32),(unsigned)bits,(unsigned)((UINT64)bits>>32),
+            SizeofResource(module,image),*(const DWORD *)entry,*(const DWORD *)(entry+4)};
+        GuiRequest(NULL,GUI_ICON_RESOURCE,0,fields);
+    }
+    return (HICON)group;
+}
+HICON WINAPI LoadIconW(HINSTANCE mod,LPCWSTR name)
+{
+    return mod ? resource_icon(mod,FindResourceW(mod,name,MAKEINTRESOURCEW(14))) : (HICON)name;
+}
+HICON WINAPI LoadIconA(HINSTANCE mod,LPCSTR name)
+{
+    return mod ? resource_icon(mod,FindResourceA(mod,name,MAKEINTRESOURCEA(14))) : (HICON)name;
+}
+BOOL WINAPI GetCursorPos(POINT *point)
+{
+    unsigned words[4];
+    if (!point || !GuiRequest(NULL,GUI_CURSOR_POSITION,0,words)) return FALSE;
+    point->x=words[0]; point->y=words[1]; return TRUE;
+}
+BOOL WINAPI AppendMenuA(HMENU menu,UINT flags,UINT_PTR id,LPCSTR text)
+{
+    if(!text || flags&(MF_BITMAP|MF_OWNERDRAW))return AppendMenuW(menu,flags,id,NULL);
+    int length=MultiByteToWideChar(CP_ACP,0,text,-1,NULL,0);
+    if(!length)return FALSE;
+    WCHAR *wide=HeapAlloc(GetProcessHeap(),0,length*sizeof(WCHAR));
+    if(!wide)return FALSE;
+    BOOL ok=MultiByteToWideChar(CP_ACP,0,text,-1,wide,length) && AppendMenuW(menu,flags,id,wide);
+    HeapFree(GetProcessHeap(),0,wide);return ok;
+}
+HMENU WINAPI CreatePopupMenu(void) { return NtUserCreatePopupMenu(); }
+BOOL WINAPI TrackPopupMenuEx(HMENU menu,UINT flags,int x,int y,HWND hwnd,TPMPARAMS *params)
+{
+    unsigned words[]={ (unsigned)(UINT_PTR)menu,(unsigned)((UINT64)(UINT_PTR)menu>>32),flags,x,y };
+    return GuiRequest(hwnd,GUI_TRACK_POPUP,sizeof(void *),words);
+}
+BOOL WINAPI TrackPopupMenu(HMENU menu,UINT flags,int x,int y,int reserved,HWND hwnd,const RECT *rect)
+{
+    return TrackPopupMenuEx(menu,flags,x,y,hwnd,NULL);
+}
+static WNDPROC window_procedure(HWND hwnd)
+{
+    unsigned address[4];
+    if (!GuiRequest(hwnd,GUI_GET_WNDPROC,0,address)) return NULL;
+    return (WNDPROC)(UINT_PTR)(((UINT64)address[1]<<32) | address[0]);
+}
+static void focus_window(HWND hwnd,WNDPROC proc)
+{
+    unsigned reply[4];
+    if (GuiRequest(hwnd,GUI_ACTIVATE,0,reply)) {
+        HWND previous=(HWND)(UINT_PTR)reply[0];
+        WNDPROC old=previous ? window_procedure(previous) : NULL;
+        if (old) old(previous,WM_KILLFOCUS,(WPARAM)hwnd,0);
+        if (GetFocus()==hwnd) proc(hwnd,WM_SETFOCUS,(WPARAM)previous,0);
+    }
+}
+static HWND create_window(CREATESTRUCTW *cs,LPCWSTR name,HINSTANCE inst,BOOL unicode)
+{
+    BOOL message_only=cs->hwndParent==HWND_MESSAGE;
+    if ((cs->style & WS_CHILD) && cs->hwndParent && !message_only) return NULL;
+    LPCWSTR title=cs->lpszName;
+    WCHAR *converted=NULL;
+    if (!unicode && title) {
+        int len=MultiByteToWideChar(CP_ACP,0,(LPCSTR)title,-1,NULL,0);
+        if (!len || !(converted=HeapAlloc(GetProcessHeap(),0,len*sizeof(WCHAR)))) return NULL;
+        MultiByteToWideChar(CP_ACP,0,(LPCSTR)title,-1,converted,len);
+        title=converted;
+    }
+    DWORD style=cs->style;
+    if(cs->style&WS_THICKFRAME) {cs->cx-=8;cs->cy-=8;}
+    if((cs->style&WS_CAPTION)==WS_CAPTION) cs->cy-=34;
+    if(cs->hMenu && (cs->style&WS_CAPTION)) cs->cy-=19;
+    if (message_only || !(style&WS_VISIBLE)) {
+        if(cs->cx<=0)cs->cx=1;
+        if(cs->cy<=0)cs->cy=1;
+    }
+    HWND hwnd=(HWND)(UINT_PTR)SurfaceOpen(title,cs->cx,cs->cy,name,cs->hMenu,style,cs->dwExStyle,cs->hwndParent,cs->x,cs->y);
+    if (converted) HeapFree(GetProcessHeap(),0,converted);
+    if (!hwnd) return NULL;
+    GuiRequest(hwnd,GUI_WINDOW_STYLE,style,NULL);
+    if(message_only || !style) GuiRequest(hwnd,GUI_HIDE,0,NULL);
+    HDC dc=DisplayDC(hwnd,cs->cx,cs->cy,cs->hMenu);
+    WNDPROC proc=window_procedure(hwnd);
+    if (!dc || !proc || !proc(hwnd,WM_NCCREATE,0,(LPARAM)cs) ||
+        proc(hwnd,WM_CREATE,0,(LPARAM)cs)==-1) {
+        if (DisplayWindowDC(hwnd)) DisplayFreeDC(dc);
+        GuiRequest(hwnd,GUI_RELEASE_WINDOW,0,NULL);
+        return NULL;
+    }
+    if ((cs->style&WS_VISIBLE) && !GetFocus()) focus_window(hwnd,proc);
+    return GuiRequest(hwnd,GUI_INVALIDATE,0,NULL) ? hwnd : NULL;
+}
+static const struct { HWND (*create_window)(CREATESTRUCTW *,LPCWSTR,HINSTANCE,BOOL); } wow_handlers={create_window};
+
+HWND WINAPI GetFocus(void)
+{
+    unsigned reply[4];
+    return GuiRequest(NULL,GUI_GET_FOCUS,0,reply) ? (HWND)(UINT_PTR)reply[0] : NULL;
+}
+static BOOL activate_mouse_window(HWND hwnd)
+{
+    WNDPROC proc=window_procedure(hwnd);
+    if (!proc || GetFocus()==hwnd) return TRUE;
+    LRESULT mode=proc(hwnd,WM_MOUSEACTIVATE,(WPARAM)hwnd,MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN));
+    if (mode!=MA_NOACTIVATE && mode!=MA_NOACTIVATEANDEAT) {
+        focus_window(hwnd,proc);
+    }
+    return mode!=MA_ACTIVATEANDEAT && mode!=MA_NOACTIVATEANDEAT;
+}
+static BOOL read_window_message(MSG *msg,UINT command,UINT flags)
+{
+    unsigned r[4];
+    do {
+        if (!GuiRequest(NULL,command,flags,r)) return FALSE;
+        *msg=(MSG){.hwnd=(HWND)(UINT_PTR)r[1],.message=r[0],.wParam=r[2],.lParam=(LONG)r[3]};
+    } while ((flags&PM_REMOVE) && msg->message==WM_LBUTTONDOWN && !activate_mouse_window(msg->hwnd));
+    return TRUE;
+}
+static BOOL NtUserGetMessage(MSG *msg,HWND filter,UINT first,UINT last)
+{
+    if (!msg || filter || first || last) return -1;
+    if (!read_window_message(msg,GUI_GET_MESSAGE,PM_REMOVE)) return -1;
+    return msg->message!=WM_QUIT;
+}
+HBRUSH WINAPI GetSysColorBrush(int index) { return NULL; }
+#include "wine-user32.inc"
+
+static void set_resize_state(const MSG *msg)
+{
+    unsigned reply[4];
+    if (!GuiRequest(msg->hwnd,GUI_WINDOW_STYLE,0,reply)) return;
+    DWORD style=reply[0] & ~WS_MAXIMIZE;
+    if (msg->wParam==SIZE_MAXIMIZED) style|=WS_MAXIMIZE;
+    if (style!=reply[0]) GuiRequest(msg->hwnd,GUI_WINDOW_STYLE,style,NULL);
+}
+LRESULT WINAPI DispatchMessageW(const MSG *msg)
+{
+#ifdef _WIN64
+    if (msg && msg->message==0x80000001) {
+        __declspec(dllimport) BOOL DisplayResizeDC(HDC,int,int);
+        unsigned size=(unsigned)msg->lParam;
+        if (!DisplayResizeDC(DisplayWindowDC(msg->hwnd),LOWORD(size),HIWORD(size)) ||
+            !GuiRequest(msg->hwnd,GUI_RESIZE,size,NULL)) return 0;
+        set_resize_state(msg);
+        WNDPROC target=window_procedure(msg->hwnd);
+        if (target) target(msg->hwnd,WM_SIZE,msg->wParam,size);
+        return InvalidateRect(msg->hwnd,NULL,FALSE);
+    }
+#endif
+    WNDPROC proc=msg && msg->hwnd ? window_procedure(msg->hwnd) : NULL;
+    return proc ? proc(msg->hwnd,msg->message,msg->wParam,msg->lParam) : 0;
+}
+#ifndef _WIN64
+static void handle_window_pos_changed(HWND,const WINDOWPOS *);
+#endif
+LRESULT WINAPI DefWindowProcW(HWND hwnd,UINT msg,WPARAM w,LPARAM l)
+{
+#ifndef _WIN64
+    if(msg==WM_WINDOWPOSCHANGED){handle_window_pos_changed(hwnd,(const WINDOWPOS *)l);return 0;}
+#endif
+    if (msg==WM_MOUSEACTIVATE) return MA_ACTIVATE;
+    if (msg==WM_CLOSE) { DestroyWindow(hwnd); return 0; }
+    return msg==WM_NCCREATE;
+}
+BOOL WINAPI InvalidateRect(HWND hwnd,const RECT *area,BOOL erase)
+{
+    return GuiRequest(hwnd,GUI_INVALIDATE,0,NULL);
+}
+HDC WINAPI BeginPaint(HWND hwnd,PAINTSTRUCT *ps)
+{
+    HDC display_dc=DisplayWindowDC(hwnd);
+    if (!display_dc || !ps) return NULL;
+    unsigned r[4];
+    if (!GuiRequest(hwnd,GUI_BEGIN_PAINT,0,r)) return NULL;
+    *ps=(PAINTSTRUCT){.hdc=display_dc,.rcPaint={0,0,r[0],r[1]}};
+    return display_dc;
+}
+BOOL WINAPI EndPaint(HWND hwnd,const PAINTSTRUCT *ps)
+{
+    HDC display_dc=DisplayWindowDC(hwnd);
+    if (!display_dc || !ps || ps->hdc!=display_dc) return FALSE;
+    SurfacePresent(hwnd,DisplayBits(display_dc),(SIZE_T)ps->rcPaint.right*ps->rcPaint.bottom*4);
+    return TRUE;
+}
+void WINAPI PostQuitMessage(int code) { GuiRequest(NULL,GUI_POST_QUIT,code,NULL); }
+
+BOOL WINAPI DestroyWindow(HWND hwnd)
+{
+    HDC dc=DisplayWindowDC(hwnd);
+    WNDPROC proc=window_procedure(hwnd);
+    if (!dc || !proc) return FALSE;
+    HMENU menu=DisplayFreeDC(dc);
+    proc(hwnd,WM_DESTROY,0,0);
+    proc(hwnd,WM_NCDESTROY,0,0);
+    if (menu) DestroyMenu(menu);
+    return GuiRequest(hwnd,GUI_RELEASE_WINDOW,0,NULL);
+}
+
+LRESULT WINAPI DefWindowProcA(HWND hwnd,UINT msg,WPARAM w,LPARAM l) { return DefWindowProcW(hwnd,msg,w,l); }
+
+#ifndef _WIN64
+#include "../wow64/window-api.h"
+#endif

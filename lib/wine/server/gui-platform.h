@@ -1,0 +1,23 @@
+/* A browser server session has a single virtual desktop. Wine owns its
+ * windows and queues. Its shared objects live inside server linear memory. */
+static struct desktop *display_desktop;
+static const struct rectangle empty_rect;
+static struct object *msg_queue_get_sync(struct object *);
+static void dispose_queue(struct object *);
+static void dispose_input(struct object *);
+static void dispose_window(struct object *);
+static const struct object_ops window_ops = {.size=sizeof(struct window),.type=&no_type,.destroy=dispose_window};
+static const struct object_ops desktop_ops = {.size=sizeof(struct desktop),.type=&no_type};
+static const struct object_ops msg_queue_ops = {.size=sizeof(struct msg_queue),.type=&no_type,.get_sync=msg_queue_get_sync,.destroy=dispose_queue};
+static const struct object_ops thread_input_ops = {.size=sizeof(struct thread_input),.type=&no_type,.destroy=dispose_input};
+#define add_desktop_hook_count(d,t,i) ((void)0)
+#define get_current_queue() (current->queue)
+#define store_message_result(...) __builtin_trap() /* no synchronous sent messages */
+#define set_reply_data_ptr(...) __builtin_trap() /* fixed-size posted messages */
+#define attach_parent_thread(w,a) ((void)0) /* top-level windows */
+#define set_process_default_desktop(...) ((void)0)
+#define set_fd_events(...) __builtin_trap() /* browser session has no queue fd */
+
+/* This display profile has no synchronous sent messages or registered timers. */
+#define receive_message(...) __builtin_trap()
+#define find_expired_timer(...) NULL

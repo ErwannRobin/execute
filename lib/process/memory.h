@@ -1,0 +1,42 @@
+#ifndef EXECUTE_MEMORY_H
+#define EXECUTE_MEMORY_H
+#include <stddef.h>
+#include <stdint.h>
+#include "layout.h"
+#define PAGE ((unsigned)EXECUTE_PAGE_SIZE)
+#define STARTUP_SIZE EXECUTE_STARTUP_SIZE
+#define VA_LIMIT (UINT64_C(1) << 47)
+__attribute__((import_module("browser"), import_name("beginMapping"))) void begin_mapping(void);
+__attribute__((import_module("browser"), import_name("endMapping"))) void end_mapping(void);
+void vm_release_frames(void *memory, size_t bytes);
+void *vm_frames(size_t bytes);
+int vm_prepare_contiguous(uintptr_t va, size_t size);
+int vm_prepare(uintptr_t va, size_t size);
+uint8_t *vm_protections(uintptr_t slab);
+void vm_install(uintptr_t va, unsigned prot, unsigned rights);
+void vm_clear(uintptr_t va, size_t size);
+void guest_read(void *out, uintptr_t va, size_t size);
+void guest_write(uintptr_t va, const void *in, size_t size);
+enum { READ = 1, WRITE = 2, EXEC = 4 };
+enum { VM_ALLOC, VM_FREE, VM_PROTECT };
+uintptr_t reserve_startup(uintptr_t va, size_t bytes);
+void map_page(uintptr_t va, unsigned rights);
+void wine_vm_init(uintptr_t start);
+uint32_t wine_vm_call(unsigned op, uintptr_t process, uintptr_t *addr, size_t *size,
+                      uintptr_t zero_bits, unsigned flags, unsigned prot, unsigned *old);
+uintptr_t vm_root(void);
+void invalidate_pages(uint64_t start, uint64_t end);
+__attribute__((import_module("browser"), import_name("fault"), noreturn))
+void guest_fault(uint64_t address, unsigned access);
+uint8_t *translate(uint64_t va, unsigned access);
+uint32_t nt_memory_call(unsigned op, uint64_t process, uint64_t addr_ptr, uint64_t arg3,
+                        uint64_t arg4, uint64_t arg5, uint64_t arg6);
+#define WINE_IMPORT(name) __attribute__((import_module("wine"), import_name(name)))
+WINE_IMPORT("prepareWine") void prepare_wine(uintptr_t scratch, uintptr_t stack_top);
+WINE_IMPORT("RtlSizeHeap") uintptr_t heap_size(uintptr_t handle, unsigned flags, uintptr_t ptr);
+WINE_IMPORT("RtlAllocateHeap") uintptr_t heap_alloc(uintptr_t handle, unsigned flags, uintptr_t size);
+WINE_IMPORT("RtlFreeHeap") int heap_free(uintptr_t handle, unsigned flags, uintptr_t ptr);
+void *guest_span(uintptr_t address, uintptr_t offset, size_t size, unsigned access);
+void *vm_host(uintptr_t va);
+
+#endif

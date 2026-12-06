@@ -1,0 +1,43 @@
+{
+  "name": "@disjukr/execute",
+  "version": "0.1.0",
+  "description": "Run Windows executables in the browser with Wine and WebAssembly.",
+  "license": "SEE LICENSE IN dist/licenses/LICENSE",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./style.css": "./dist/style.css"
+  },
+  "bin": {
+    "execute-runtime-assets": "./bin/copy-assets.js"
+  },
+  "files": [
+    "dist/assets",
+    "dist/index.js",
+    "dist/style.css",
+    "dist/licenses",
+    "dist/types",
+    "bin/copy-assets.js"
+  ],
+  "scripts": {
+    "dev": "node build.js dist && vite",
+    "build": "node build.js dist",
+    "test": "node build.js ../build/windows-tests --with-tests && node tests/check.mjs ../build/windows-tests",
+    "prepack": "node build.js dist",
+    "test:desktop": "node tests/desktop.mjs",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "webaudio-tinysynth": "^1.1.3",
+    "vite": "8.4.1",
+    "@solidjs/vite-plugin": "3.0.1",
+    "typescript": "~7.0.2"
+  },
+  "peerDependencies": {
+    "@solidjs/web": "^2.0.4",
+    "solid-js": "^2.0.4"
+  }
+}

@@ -1,0 +1,175 @@
+/* Wine VM runs on the core side: addresses in a view are guest addresses,
+ * while the view tree and NT syscall arguments are private Wasm objects. */
+#include "ntstatus.h"
+#include "wine/rbtree.h"
+#include "../../process/memory.h"
+#include "wine-virtual.inc"
+
+void wine_vm_init(uintptr_t start)
+{
+    address_space_start = (void *)start;
+    host_addr_space_limit = user_space_limit;
+    wine_rb_init(&views_tree, compare_view);
+}
+
+static BOOL fits(const void *addr, SIZE_T size)
+{
+    uintptr_t offset = (uintptr_t)addr - (uintptr_t)address_space_start;
+    uintptr_t limit = (uintptr_t)host_addr_space_limit - (uintptr_t)address_space_start;
+    return offset < limit && size <= limit-offset;
+}
+
+static void *try_map_free_area(void *low, void *high, ptrdiff_t step, void *candidate,
+                               size_t size, int prot)
+{
+    uintptr_t pos = (uintptr_t)candidate, end = (uintptr_t)high;
+    return candidate >= low && pos <= end && size <= end-pos && fits(candidate,size) ? candidate : NULL;
+}
+static void *alloc_reserved_area(void *low, void *high, size_t size, int top_down,
+                                 int prot, size_t mask)
+{
+    low = max(low, address_space_start);
+    high = min(high, host_addr_space_limit);
+    if (!size || low >= high || size > (uintptr_t)high-(uintptr_t)low) return NULL;
+    return map_free_area(low,high,size,top_down,prot,mask);
+}
+static NTSTATUS map_fixed_area(void *addr, size_t size, int prot)
+{
+    if (!size || !fits(addr,size) || find_view_range(addr,size)) return STATUS_CONFLICTING_ADDRESSES;
+    return STATUS_SUCCESS;
+}
+
+static BYTE get_page_vprot(const void *addr)
+{
+    uintptr_t va = (uintptr_t)addr;
+    BYTE *slab = vm_protections(va >> 21);
+    return slab ? slab[(va >> 12) & 511] : 0;
+}
+static void set_page_vprot(void *addr, size_t size, BYTE prot)
+{
+    if (!size) return;
+    if (!fits(addr,size) || ((uintptr_t)addr & page_mask)) __builtin_trap();
+    size = ROUND_SIZE(0,size,page_mask);
+    uintptr_t start=(uintptr_t)addr;
+    if (!prot) vm_clear(start,size);
+    else {
+        unsigned rights=get_unix_prot(prot);
+        for (uintptr_t va=start; va<start+size; va+=PAGE) vm_install(va,prot,rights);
+    }
+    invalidate_pages(start,start+size);
+}
+/* Section mapping uses the same Wine view tree and allocation search as private VM. */
+static uintptr_t reserve_view(uintptr_t addr, size_t size, unsigned type)
+{
+    struct file_view *view;
+    if (!size || size % PAGE || addr % PAGE) return 0;
+    unsigned prot = type | VPROT_READ | VPROT_WRITE | VPROT_EXEC;
+    if (map_view(&view,(void *)addr,size,0,prot,0,0,granularity_mask)) return 0;
+    return (uintptr_t)view->base;
+}
+uintptr_t reserve_startup(uintptr_t addr, size_t size)
+{
+    return reserve_view(addr, size, SEC_FILE);
+}
+
+void map_page(uintptr_t va, unsigned rights)
+{
+    void *addr = (void *)va;
+    struct file_view *view = find_view(addr,PAGE);
+    if (!view || !(view->protect & SEC_FILE) || va%PAGE || rights>7) __builtin_trap();
+    set_page_vprot(addr,PAGE,rights | VPROT_COMMITTED);
+}
+
+uint32_t wine_vm_call(unsigned op, uintptr_t process, uintptr_t *addr, size_t *size,
+                      uintptr_t zero_bits, unsigned flags, unsigned prot, unsigned *old)
+{
+    /* Features requiring additional page-fault or host facilities are unavailable here. */
+    if ((op != VM_FREE && (prot & PAGE_GUARD)) ||
+        (op == VM_ALLOC && (flags & (MEM_WRITE_WATCH | MEM_PHYSICAL)))) return STATUS_NOT_SUPPORTED;
+    switch (op) {
+    case VM_ALLOC: return NtAllocateVirtualMemory((HANDLE)process,(void **)addr,zero_bits,size,flags,prot);
+    case VM_FREE: return NtFreeVirtualMemory((HANDLE)process,(void **)addr,size,flags);
+    default: return NtProtectVirtualMemory((HANDLE)process,(void **)addr,size,prot,old);
+    }
+}
+
+static void discard_contents(void *addr, size_t size)
+{
+    if (!fits(addr,size)) __builtin_trap();
+    for (size_t off=0; off<size; off+=PAGE) {
+        void *page = vm_host((uintptr_t)addr+off);
+        if (page) __builtin_memset(page,0,PAGE);
+    }
+}
+
+/* The browser supplies the file bytes. The PE headers have already been
+ * bounded by the caller. Keep file offsets separate from guest addresses. */
+__attribute__((import_module("browser"), import_name("readImage")))
+extern void read_image(unsigned offset, void *dest, unsigned size);
+
+static BOOL prepare_section(struct file_view *view, SIZE_T offset, SIZE_T size)
+{
+    char *addr = (char *)view->base + offset;
+    if ((offset & page_mask) || offset > view->size || size > view->size - offset) return FALSE;
+    for (SIZE_T p = 0; p < size; p += PAGE)
+        if (get_page_vprot(addr + p) & VPROT_COMMITTED) return FALSE;
+    if (!vm_prepare_contiguous((uintptr_t)addr,size)) return FALSE;
+    set_page_vprot(addr, size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE);
+    return TRUE;
+}
+
+static NTSTATUS map_file_into_view(struct file_view *view, SIZE_T file_length, SIZE_T offset,
+                                   SIZE_T length, SIZE_T file_start, BYTE prot, BOOL removable)
+{
+    if (file_start >= file_length || offset > view->size || length > view->size-offset)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    read_image(file_start, vm_host((uintptr_t)view->base + offset), min(length, file_length-file_start));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS map_sections(struct file_view *view, IMAGE_NT_HEADERS *nt, SIZE_T header_size, SIZE_T fd)
+{
+    char *ptr = view->base;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    const SIZE_T align_mask = page_mask, total_size = view->size;
+    const struct { SIZE_T st_size; } st = { fd };
+    unsigned i;
+    BOOL removable = TRUE;
+#define WARN_(ch) WARN
+#define ERR_(ch) ERR
+#define TRACE_(ch) TRACE
+#include "wine-image.inc"
+    return STATUS_SUCCESS;
+done:
+    return STATUS_INVALID_IMAGE_FORMAT;
+}
+
+static uintptr_t map_image(uintptr_t preferred, unsigned size, unsigned headers, unsigned file_length)
+{
+    if (!headers || headers > size || headers > file_length) return 0;
+    uintptr_t va = reserve_view(preferred, size, SEC_IMAGE | SEC_FILE);
+    if (!va) return 0;
+    struct file_view *view = find_view((void *)va, size);
+    if (!prepare_section(view, 0, ROUND_SIZE(0, headers, page_mask))) goto invalid;
+    IMAGE_DOS_HEADER *dos = vm_host(va);
+    read_image(0, dos, headers);
+    if (headers < sizeof(*dos) || (unsigned)dos->e_lfanew > headers) goto invalid;
+    unsigned offset = dos->e_lfanew;
+    if (sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) > headers-offset) goto invalid;
+    IMAGE_NT_HEADERS *nt = (void *)((BYTE *)dos + offset);
+    SIZE_T table = offset + offsetof(IMAGE_NT_HEADERS, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    if (table > headers || nt->FileHeader.NumberOfSections > (headers-table)/sizeof(IMAGE_SECTION_HEADER)) goto invalid;
+    if (!map_sections(view, nt, headers, file_length)) return va;
+invalid:
+    delete_view(view);
+    return 0;
+}
+
+__attribute__((export_name("mapImage")))
+uintptr_t map_image_exclusive(uintptr_t preferred, unsigned size, unsigned headers, unsigned file_length)
+{
+    begin_mapping();
+    uintptr_t va = map_image(preferred,size,headers,file_length);
+    end_mapping();
+    return va;
+}

@@ -1,0 +1,46 @@
+#include <windows.h>
+
+static const char *update(void)
+{
+    HANDLE f = CreateFileW(L"save.dat", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return "Open failed";
+    BOOL exists = GetLastError() == ERROR_ALREADY_EXISTS;
+    DWORD count;
+    BYTE data[4];
+    if (exists) {
+        if (!ReadFile(f, data, 4, &count, NULL) || count != 4 ||
+            data[1] != 2 || data[2] != 3 || data[3] != 4) return "Unexpected saved data";
+        if (data[0] == 9) {
+            CloseHandle(f);
+            return "Verified";
+        }
+        if (data[0] != 1 || !CloseHandle(f)) return "Unexpected saved data";
+        f = CreateFileA("SAVE.DAT", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) return "Reopen failed";
+        data[0] = 9;
+        if (!WriteFile(f, data, 1, &count, NULL) || count != 1) return "Update failed";
+    } else {
+        data[0]=1; data[1]=2; data[2]=3; data[3]=4;
+        if (!WriteFile(f, data, 2, &count, NULL) || count != 2 ||
+            !WriteFile(f, data+2, 2, &count, NULL) || count != 2) return "Write failed";
+    }
+    if (!CloseHandle(f)) return "Close failed";
+    return exists ? "Updated" : "Created";
+}
+
+static LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcA(hwnd,msg,wp,lp);
+}
+void start(void)
+{
+    const char *title = update();
+    WNDCLASSA cls = {.lpfnWndProc=procedure,.lpszClassName="Writer"};
+    RegisterClassA(&cls);
+    CreateWindowExA(0,cls.lpszClassName,title,WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    0,0,320,180,NULL,NULL,NULL,NULL);
+    MSG msg;
+    while (GetMessageW(&msg,NULL,0,0)>0) DispatchMessageW(&msg);
+    ExitProcess(0);
+}

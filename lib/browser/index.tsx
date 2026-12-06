@@ -1,0 +1,1142 @@
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  onSettled,
+} from "solid-js";
+import {
+  runExecutable,
+  type ExecuteLocale,
+  type MenuItem,
+  type ShellEvent,
+  type SendCommand,
+  type SurfaceOpen,
+} from "./launch";
+import { WindowThumbnail } from "./window-thumbnail";
+import { executableIcon } from "./executable-icon";
+
+import type { JSX } from "@solidjs/web";
+
+import { readBytes, type ExecuteFileSystem } from "./file-system.js";
+import { windowsPath } from "./windows-path";
+export {
+  memoryFileSystem,
+  type ExecuteFileSystem,
+  type FileContents,
+} from "./file-system.js";
+
+export type { ExecuteLocale } from "./launch";
+
+export interface DesktopShortcut {
+  path: string;
+  label?: string;
+}
+export interface ExecuteDesktopProps {
+  /** Public directory containing the runtime assets. Defaults to ./execute-runtime/. */
+  assetsURL?: string | URL;
+  muted?: boolean;
+  locale?: ExecuteLocale;
+  fileSystem: ExecuteFileSystem;
+  shortcuts: readonly DesktopShortcut[];
+  onShortcutRename?: (path: string, label: string) => void;
+  onShortcutRemove?: (path: string) => void;
+  taskbarStart?: JSX.Element;
+  desktopMenuItems?: readonly { label: string; onSelect: () => void }[];
+  onOutput?: (chunk: Uint8Array) => void;
+  onError?: (error: Error) => void;
+}
+
+type Point = { x: number; y: number };
+type Shortcut = {
+  path: string;
+  src?: string;
+  name: () => string;
+  rename: (name: string) => void;
+  pos: [number, number];
+  element?: HTMLDivElement;
+};
+type DesktopWindow = SurfaceOpen & {
+  group: number;
+  send: SendCommand;
+  app: string;
+  guestHidden: () => boolean;
+  setGuestHidden: (value: boolean) => void;
+  taskbarMotion?: Animation;
+  snapPreview?: HTMLElement;
+  captionURL?: string;
+};
+type Task = {
+  app: string;
+  group: number;
+  pid: number;
+  name: string;
+  icon: Shortcut;
+};
+type ButtonEvent = MouseEvent & { currentTarget: HTMLButtonElement };
+type TrayIcon = {
+  group: number;
+  key: string;
+  tip: string;
+  icon: Shortcut;
+  src?: string;
+  invoke: (event: ButtonEvent, context: boolean) => void;
+};
+type MenuState = Point & {
+  items: MenuItem[];
+  done?: (id: number) => void;
+  owner?: { group: number; tid: number };
+};
+
+function createAppIcon(src?: string): HTMLSpanElement {
+  const icon = document.createElement("span");
+  icon.className = "execute-app-icon";
+  icon.setAttribute("aria-hidden", "true");
+  if (src) {
+    const image = document.createElement("img");
+    image.src = src;
+    image.alt = "";
+    icon.append(image);
+  } else {
+    icon.append(document.createElement("i"));
+  }
+  return icon;
+}
+
+function drag(
+  element: HTMLElement,
+  down: PointerEvent,
+  move: (dx: number, dy: number) => void,
+  drop?: (event: PointerEvent) => void,
+) {
+  if (down.button !== 0) return;
+  const { pointerId, clientX, clientY } = down;
+  element.setPointerCapture(pointerId);
+  function motion(e: PointerEvent) {
+    if (e.pointerId === pointerId)
+      move(e.clientX - clientX, e.clientY - clientY);
+  }
+  function end(e: PointerEvent) {
+    if (e.pointerId !== pointerId) return;
+    element.removeEventListener("pointerup", release);
+    element.removeEventListener("pointermove", motion);
+    element.removeEventListener("lostpointercapture", end);
+  }
+  function release(e: PointerEvent) {
+    if (e.pointerId === pointerId) drop?.(e);
+  }
+  element.addEventListener("pointerup", release);
+  element.addEventListener("pointermove", motion);
+  element.addEventListener("lostpointercapture", end);
+}
+const clamp = (v: number, max: number) => Math.max(0, Math.min(v, max));
+
+function hasTaskbarEntry(w: DesktopWindow) {
+  const WS_CHILD = 0x40000000,
+    WS_EX_TOOLWINDOW = 0x80,
+    WS_EX_APPWINDOW = 0x40000,
+    WS_EX_NOACTIVATE = 0x08000000;
+  if (w.guestHidden() || w.owner === 0xfffffffd || w.style & WS_CHILD)
+    return false;
+  return (
+    !!(w.exStyle & WS_EX_APPWINDOW) ||
+    (!w.owner && !(w.exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)))
+  );
+}
+
+export function ExecuteDesktop(props: ExecuteDesktopProps): JSX.Element {
+  const audioState = new EventTarget();
+  createEffect(() => props.muted, () => { audioState.dispatchEvent(new Event("change")); });
+  const [icons, setIcons] = createSignal<Shortcut[]>([]),
+    [selected, select] = createSignal<Shortcut | null>(null);
+  const [tasks, setTasks] = createSignal<Task[]>([]),
+    [tray, setTray] = createSignal<TrayIcon[]>([]);
+  const [menu, setMenu] = createSignal<MenuState | null>(null),
+    [active, setActive] = createSignal<DesktopWindow | null>(null);
+  const [windows, setWindows] = createSignal<DesktopWindow[]>([]);
+  const applications = createMemo(() => {
+    const result = new Map<string, { task: Task; windows: DesktopWindow[] }>();
+    for (const task of tasks()) {
+      if (!result.has(task.app)) result.set(task.app, { task, windows: [] });
+    }
+    for (const w of windows())
+      if (hasTaskbarEntry(w)) result.get(w.app)?.windows.push(w);
+    return result;
+  });
+  // Keep a departing task in the flex row until its slot has collapsed.
+  const [taskSlots, setTaskSlots] = createSignal<Task[]>([]);
+  createEffect(
+    () =>
+      [...applications().values()]
+        .filter((entry) => entry.windows.length)
+        .map((entry) => entry.task),
+    (visible) => {
+      setTaskSlots((previous) => [
+        ...previous,
+        ...visible.filter(
+          (task) => !previous.some((slot) => slot.app === task.app),
+        ),
+      ]);
+    },
+  );
+  function removeClosedSlot(app: string) {
+    if (!applications().get(app)?.windows.length)
+      setTaskSlots((slots) => slots.filter((task) => task.app !== app));
+  }
+  const [preview, setPreview] = createSignal<{
+    app: string;
+    anchor: number;
+  } | null>(null);
+  const livePreviewWindows = () =>
+    applications().get(preview()?.app ?? "")?.windows ?? [];
+  const [previewClosing, setPreviewClosing] = createSignal(false);
+  const previewWindows = createMemo<DesktopWindow[]>((previous) => {
+    if (!preview()) return [];
+    const live = livePreviewWindows();
+    return live.length ? live : (previous ?? []);
+  });
+  createEffect(
+    () => !!preview() && !livePreviewWindows().length,
+    (empty) => {
+      if (empty) hidePreview();
+    },
+  );
+  let previewTimer: number | undefined, peeked: DesktopWindow | undefined;
+  function peek(w?: DesktopWindow) {
+    peeked?.element.removeAttribute("data-peek");
+    peeked = w;
+    area.toggleAttribute("data-peeking", !!w);
+    w?.element.setAttribute("data-peek", "");
+  }
+  let keepPreview = false;
+  function hidePreview() {
+    keepPreview = false;
+    clearTimeout(previewTimer);
+    if (peeked) peek();
+    if (preview() && !disposed) setPreviewClosing(true);
+  }
+  function leavePreview() {
+    if (keepPreview) return;
+    clearTimeout(previewTimer);
+    previewTimer = window.setTimeout(hidePreview, 200);
+  }
+  function openPreview(app: string, button: HTMLElement, delay: number) {
+    clearTimeout(previewTimer);
+    if (currentMenu || !applications().get(app)?.windows.length) return;
+    const show = () => {
+      keepPreview = false;
+      if (!button.isConnected || currentMenu) return;
+      if (peeked) peek();
+      const r = button.getBoundingClientRect(),
+        desktop = root.getBoundingClientRect();
+      setPreviewClosing(false);
+      setPreview({
+        app,
+        anchor: ((r.left + r.width / 2 - desktop.left) / desktop.width) * 100,
+      });
+    };
+    if (delay) previewTimer = window.setTimeout(show, delay);
+    else show();
+  }
+  function closeWindow(w: DesktopWindow) {
+    if (w.element.isConnected && !w.guestHidden())
+      w.send({ kind: "close", tid: w.tid, hwnd: w.hwnd });
+  }
+  function taskContext(
+    app: string,
+    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    event.preventDefault();
+    hidePreview();
+    const wins = applications().get(app)?.windows ?? [];
+    if (!wins.length) return;
+    const r = event.currentTarget.getBoundingClientRect();
+    openMenu(event.clientX || r.left, r.top - 46, [
+      {
+        text: wins.length === 1 ? "Close window" : "Close all windows",
+        run: () => {
+          for (const w of [...wins].reverse()) closeWindow(w);
+        },
+      },
+    ]);
+  }
+  const groups = new Set<AbortController>(),
+    urls = new Set<string>();
+  let root!: HTMLDivElement,
+    area!: HTMLElement,
+    serial = 0,
+    z = 1,
+    currentMenu: MenuState | null = null,
+    disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    hidePreview();
+    for (const w of windows()) w.taskbarMotion?.cancel();
+    dismiss();
+    for (const group of groups) group.abort();
+    for (const url of urls) URL.revokeObjectURL(url);
+  });
+  function dismiss(id = 0) {
+    const old = currentMenu;
+    currentMenu = null;
+    setMenu(null);
+    old?.done?.(id);
+  }
+  function openMenu(
+    x: number,
+    y: number,
+    items: MenuItem[],
+    done?: MenuState["done"],
+    owner?: MenuState["owner"],
+  ) {
+    hidePreview();
+    dismiss();
+    const box = root.getBoundingClientRect();
+    currentMenu = {
+      items,
+      done,
+      owner,
+      x: clamp(x - box.left, box.width - 205),
+      y: clamp(
+        y - box.top,
+        box.height - Math.min(box.height, items.length * 34 + 14),
+      ),
+    };
+    setMenu(currentMenu);
+    requestAnimationFrame(() =>
+      root
+        .querySelector<HTMLButtonElement>(
+          ".execute-popup button:not(:disabled)",
+        )
+        ?.focus(),
+    );
+  }
+  function position(el: HTMLElement, x: number, y: number) {
+    el.style.left =
+      clamp(x, area.clientWidth - Math.min(80, el.offsetWidth)) + "px";
+    el.style.top = clamp(y, area.clientHeight - 36) + "px";
+  }
+  function tile(index: number): [number, number] {
+    const rows = Math.max(1, Math.floor((area.clientHeight - 12) / 88));
+    return [8 + Math.floor(index / rows) * 92, 8 + (index % rows) * 88];
+  }
+  function makeShortcut(
+    fs: ExecuteFileSystem,
+    path: string,
+    label: string,
+    index: number,
+  ): Shortcut {
+    const [name, rename] = createSignal(label);
+    const [src, setSrc] = createSignal<string>();
+    // A data URL follows the shortcut's lifetime, including any running task.
+    void readBytes(fs, path)
+      .then((bytes) => {
+        if (!bytes || disposed) return;
+        const blob = executableIcon(bytes.slice().buffer);
+        if (!blob) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (!disposed) setSrc(String(reader.result));
+        };
+        reader.readAsDataURL(blob);
+      })
+      .catch((error) => (props.onError ?? console.error)(error));
+    return {
+      path,
+      name,
+      rename,
+      get src() {
+        return src();
+      },
+      pos: tile(index),
+    };
+  }
+  let previousFS: ExecuteFileSystem | undefined;
+  createEffect(
+    () => ({
+      fs: props.fileSystem,
+      items: props.shortcuts.map(({ path, label }) => ({
+        path: windowsPath(path),
+        label,
+      })),
+    }),
+    ({ fs, items }) => {
+      const previous = new Map(
+        (previousFS === fs ? icons() : []).map((icon) => [
+          icon.path.toLowerCase(),
+          icon,
+        ]),
+      );
+      const next = new Map<string, Shortcut>();
+      for (const { path, label } of items) {
+        const key = path.toLowerCase();
+        if (next.has(key)) continue;
+        const name = label ?? path.slice(path.lastIndexOf("\\") + 1);
+        const icon =
+          previous.get(key) ?? makeShortcut(fs, path, name, next.size);
+        icon.rename(name);
+        next.set(key, icon);
+      }
+      previousFS = fs;
+      setIcons([...next.values()]);
+      if (selected() && next.get(selected()!.path.toLowerCase()) !== selected())
+        select(null);
+    },
+  );
+  function taskButton(w: DesktopWindow) {
+    return root.querySelector<HTMLElement>(
+      `.execute-task[data-app="${CSS.escape(w.app)}"]`,
+    );
+  }
+  function bounceTaskIcon(button: HTMLElement | null, distance: number) {
+    const icon = button?.querySelector<HTMLElement>(".execute-app-icon");
+    if (!icon || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const start = getComputedStyle(icon).transform;
+    for (const animation of icon.getAnimations()) animation.cancel();
+    const peak = `translateY(${distance}px)`;
+    // The reference icon holds at the peak, then settles past its baseline.
+    icon.animate(
+      [
+        { transform: start },
+        { transform: peak, offset: 0.13 },
+        { transform: peak, offset: 0.5 },
+        { transform: `translateY(${-Math.sign(distance)}px)`, offset: 0.71 },
+        { transform: "translateY(0)" },
+      ],
+      { duration: 480 },
+    );
+  }
+  let focused: DesktopWindow | null = null;
+  function focusWindow(w: DesktopWindow | null) {
+    if (w === focused) return;
+    if (focused) {
+      focused.snapPreview?.remove();
+      focused.snapPreview = undefined;
+      focused.element.removeAttribute("data-active");
+      focused.send({
+        kind: "deactivate",
+        tid: focused.tid,
+        hwnd: focused.hwnd,
+      });
+    }
+    focused = w;
+    setActive(w);
+    if (!w) return;
+    w.element.setAttribute("data-active", "");
+    w.element.style.zIndex = String(++z);
+    w.send({ kind: "activate", tid: w.tid, hwnd: w.hwnd });
+  }
+  const focusListeners = new AbortController();
+  onSettled(() => {
+    // Shrinking the flyout can move it out from under a stationary pointer.
+    // Dismiss after the next deliberate move outside, or the usual click/Escape.
+    document.addEventListener(
+      "pointermove",
+      (e) => {
+        if (
+          !keepPreview ||
+          !(e.target instanceof Element) ||
+          e.target.closest(".execute-task,.execute-previews")
+        )
+          return;
+        keepPreview = false;
+        leavePreview();
+      },
+      { signal: focusListeners.signal },
+    );
+    window.addEventListener(
+      "blur",
+      () => {
+        hidePreview();
+        focusWindow(null);
+      },
+      {
+        signal: focusListeners.signal,
+      },
+    );
+    window.addEventListener(
+      "focus",
+      () => {
+        const w = windows().find((w) =>
+          w.element.contains(document.activeElement),
+        );
+        if (w && !w.element.hidden) focusWindow(w);
+      },
+      { signal: focusListeners.signal },
+    );
+  });
+  onCleanup(() => focusListeners.abort());
+  function activate(w: DesktopWindow) {
+    if (!w.element.isConnected || w.guestHidden()) return;
+    if (w.element.hidden || w.taskbarMotion?.id === "minimize")
+      moveWindowToTaskbar(w, false);
+    w.element.focus({ preventScroll: true });
+    focusWindow(w);
+  }
+  function minimizeWindow(w: DesktopWindow) {
+    if (!w.element.hidden && w.taskbarMotion?.id !== "minimize")
+      moveWindowToTaskbar(w, true);
+  }
+  function moveWindowToTaskbar(w: DesktopWindow, minimize: boolean) {
+    const frame = w.element;
+    const button = taskButton(w);
+    const visible = !frame.hidden && frame.getBoundingClientRect();
+    w.taskbarMotion?.cancel();
+    w.taskbarMotion = undefined;
+    frame.hidden = false;
+    function finish() {
+      frame.hidden = minimize;
+      if (minimize && focused === w) focusWindow(null);
+    }
+    if (!button || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      finish();
+      return;
+    }
+    const full = frame.getBoundingClientRect();
+    const target = button.getBoundingClientRect();
+    const normal = { transform: "none", transformOrigin: "0 0" };
+    const at = (x: number, y: number, scale: number) => ({
+      transform: `translate(${x - full.x}px, ${y - full.y}px) scale(${scale})`,
+      transformOrigin: "0 0",
+    });
+    const folded = at(
+      target.x + target.width / 2,
+      target.y + target.height / 2,
+      0,
+    );
+    const from =
+      visible && full.width
+        ? at(visible.x, visible.y, visible.width / full.width)
+        : folded;
+    // Scale samples from Microsoft's 50 fps minimize/restore reference.
+    // Both directions target the same icon, with a longer settling phase on restore.
+    const animation = frame.animate([from, minimize ? folded : normal], {
+      id: minimize ? "minimize" : "restore",
+      duration: minimize ? 180 : 340,
+      easing: minimize
+        ? "linear(0, .01 22%, .055 44%, .17 66%, .42 78%, .72 89%, 1)"
+        : "linear(0, .08 6%, .29 12%, .58 18%, .74 30%, .84 42%, .94 60%, .985 78%, 1)",
+    });
+    bounceTaskIcon(button, minimize ? 4 : -4);
+    w.taskbarMotion = animation;
+    animation.onfinish = () => {
+      if (w.taskbarMotion !== animation) return;
+      w.taskbarMotion = undefined;
+      finish();
+    };
+  }
+  function removeIcon(icon: Shortcut) {
+    props.onShortcutRemove?.(icon.path);
+    select(null);
+    // Running windows can still use this image until the desktop is disposed.
+  }
+  function rename(icon: Shortcut) {
+    if (!props.onShortcutRename) return;
+    const field = icon.element?.querySelector("input");
+    if (!field) return;
+    field.value = icon.name();
+    field.hidden = false;
+    field.focus();
+    field.select();
+  }
+  function iconMenu(e: MouseEvent, icon: Shortcut) {
+    e.preventDefault();
+    e.stopPropagation();
+    select(icon);
+    openMenu(e.clientX, e.clientY, [
+      { text: "Open", run: () => launch(icon) },
+      ...(props.onShortcutRename
+        ? [{ text: "Rename", run: () => rename(icon) }]
+        : []),
+      ...(props.onShortcutRemove
+        ? [{ text: "Delete", run: () => removeIcon(icon) }]
+        : []),
+    ]);
+  }
+  function arrange() {
+    [...icons()]
+      .sort((a, b) => a.name().localeCompare(b.name()))
+      .forEach((icon, i) => icon.element && position(icon.element, ...tile(i)));
+  }
+  function launch(icon: Shortcut) {
+    const controller = new AbortController(),
+      group = ++serial;
+    groups.add(controller);
+    const same = (item: { group: number }) => item.group === group;
+    const trayURLs = new Map<string, string>();
+    const programByPid = new Map<number, string>();
+    let trayPoint: Point | null = null;
+    function events(e: ShellEvent, send: SendCommand) {
+      if (disposed) return;
+      const match = (item: { group: number; pid: number }) =>
+        same(item) && "pid" in e && item.pid === e.pid;
+      const win = windows().find(
+        (w) => same(w) && "hwnd" in e && w.hwnd === e.hwnd,
+      );
+      if (e.kind === "processStarted") {
+        const app = e.path.toLowerCase();
+        programByPid.set(e.pid, app);
+        setTasks((list) => [
+          ...list,
+          { app, group, pid: e.pid, name: e.path, icon },
+        ]);
+      }
+      if (e.kind === "surfaceOpen") {
+        const [guestHidden, setGuestHidden] = createSignal(
+          !(e.style & 0x10000000),
+        );
+        const w: DesktopWindow = {
+          ...e,
+          group,
+          send,
+          app: programByPid.get(e.pid)!,
+          guestHidden,
+          setGuestHidden,
+        };
+        setWindows((list) => [...list, w]);
+        if (e.icon) {
+          w.captionURL = URL.createObjectURL(
+            new Blob([e.icon], { type: "image/x-icon" }),
+          );
+          urls.add(w.captionURL);
+        }
+        w.caption.prepend(createAppIcon(w.captionURL ?? icon.src));
+        w.element.addEventListener("focusin", () => focusWindow(w));
+        w.element.addEventListener("focusout", (event) => {
+          if (
+            focused === w &&
+            !w.element.contains(event.relatedTarget as Node | null)
+          )
+            focusWindow(null);
+        });
+        w.element.addEventListener(
+          "pointerdown",
+          (event) => {
+            if (!(event.target instanceof Element)) return;
+            if (
+              !event.target.closest(
+                "button,summary,canvas,input,select,textarea",
+              )
+            )
+              w.element.focus({ preventScroll: true });
+          },
+          true,
+        );
+        const minimize = document.createElement("button");
+        minimize.setAttribute("aria-label", "Minimize window");
+        minimize.dataset.control = "minimize";
+        minimize.hidden = true;
+        minimize.onclick = () => minimizeWindow(w);
+        w.caption.insertBefore(minimize, w.caption.lastChild);
+        w.caption.onpointerdown = (event) => {
+          if (event.target instanceof Element && event.target.closest("button"))
+            return;
+          activate(w);
+          if (!event.isPrimary || event.button !== 0) return;
+          const frame = w.element;
+          const bounds = frame.getBoundingClientRect();
+          const fraction = (event.clientX - bounds.left) / bounds.width;
+          const gripY = event.clientY - bounds.top;
+          let gripX = event.clientX - bounds.left;
+          let maximized = frame.hasAttribute("data-maximized");
+          let moved = false;
+          const clearGlass = () => {
+            w.snapPreview?.remove();
+            w.snapPreview = undefined;
+          };
+          const atTop = (x: number, y: number, r: DOMRect) =>
+            y <= r.top + 5 &&
+            x >= r.left &&
+            x <= r.right &&
+            !!frame.querySelector('[data-control="maximize"]:not([hidden])');
+          w.caption.addEventListener("lostpointercapture", clearGlass, {
+            once: true,
+          });
+          drag(
+            w.caption,
+            event,
+            (dx, dy) => {
+              if (!moved && (maximized ? dy < 5 : Math.hypot(dx, dy) < 5))
+                return;
+              moved = true;
+              const areaBounds = area.getBoundingClientRect();
+              const place = () =>
+                position(
+                  frame,
+                  event.clientX + dx - areaBounds.left - gripX,
+                  event.clientY + dy - areaBounds.top - gripY,
+                );
+              if (maximized) {
+                w.setMaximized(false, () => {
+                  gripX = fraction * frame.offsetWidth;
+                  place();
+                });
+                maximized = frame.hasAttribute("data-maximized");
+              } else {
+                place();
+              }
+              if (atTop(event.clientX + dx, event.clientY + dy, areaBounds)) {
+                if (!w.snapPreview) {
+                  const glass = document.createElement("div");
+                  glass.className = "execute-snap-preview";
+                  glass.setAttribute("aria-hidden", "true");
+                  glass.style.zIndex = frame.style.zIndex;
+                  const r = frame.getBoundingClientRect();
+                  glass.style.setProperty(
+                    "--snap-inset",
+                    [
+                      r.top - areaBounds.top,
+                      areaBounds.right - r.right,
+                      areaBounds.bottom - r.bottom,
+                      r.left - areaBounds.left,
+                    ]
+                      .map((n) => Math.max(0, n) + "px")
+                      .join(" "),
+                  );
+                  frame.before(glass);
+                  w.snapPreview = glass;
+                }
+              } else clearGlass();
+            },
+            (up) => {
+              const areaBounds = area.getBoundingClientRect();
+              clearGlass();
+              if (moved && atTop(up.clientX, up.clientY, areaBounds))
+                w.setMaximized(true);
+            },
+          );
+        };
+        activate(w);
+      }
+      if (e.kind === "surfaceShown" && win) {
+        win.setGuestHidden(false);
+        activate(win);
+      }
+      if (e.kind === "surfaceHidden" && win) {
+        if (peeked === win) peek();
+        win.setGuestHidden(true);
+        if (focused === win) focusWindow(null);
+      }
+      if (
+        e.kind === "surfaceClosed" ||
+        e.kind === "processClosed" ||
+        e.kind === "drained"
+      ) {
+        for (const w of windows()) {
+          if (
+            (e.kind === "drained" && same(w)) ||
+            (e.kind === "processClosed" && match(w)) ||
+            (e.kind === "surfaceClosed" && w === win)
+          ) {
+            if (focused === w) focusWindow(null);
+            if (w.captionURL) {
+              URL.revokeObjectURL(w.captionURL);
+              urls.delete(w.captionURL);
+            }
+            if (peeked === w) peek();
+            w.taskbarMotion?.cancel();
+            setWindows((list) => list.filter((item) => item !== w));
+          }
+        }
+        if (e.kind === "processClosed")
+          setTasks((list) => list.filter((t) => !match(t)));
+        if (e.kind === "drained") {
+          for (const url of trayURLs.values()) {
+            URL.revokeObjectURL(url);
+            urls.delete(url);
+          }
+          trayURLs.clear();
+          groups.delete(controller);
+          setTasks((list) => list.filter((t) => !same(t)));
+          setTray((list) => list.filter((t) => !same(t)));
+          if (currentMenu?.owner?.group === group) dismiss();
+        }
+      }
+      if (e.kind === "trayRemove" || e.kind === "trayIcon") {
+        const src =
+          e.kind === "trayIcon" && e.image
+            ? URL.createObjectURL(new Blob([e.image], { type: "image/x-icon" }))
+            : undefined;
+        const old = trayURLs.get(e.key);
+        if (old) {
+          URL.revokeObjectURL(old);
+          urls.delete(old);
+          trayURLs.delete(e.key);
+        }
+        if (src) {
+          urls.add(src);
+          trayURLs.set(e.key, src);
+        }
+        setTray((list) => {
+          const rest = list.filter((t) => !(same(t) && t.key === e.key));
+          if (e.kind === "trayIcon")
+            rest.push({
+              ...e,
+              group,
+              icon,
+              src,
+              invoke(event, context) {
+                const box = event.currentTarget.getBoundingClientRect();
+                trayPoint = {
+                  x: event.clientX || box.left,
+                  y: event.clientY || box.top,
+                };
+                send({ kind: "trayInput", key: e.key, context, ...trayPoint });
+              },
+            });
+          return rest;
+        });
+      }
+      if (e.kind === "popup") {
+        openMenu(
+          trayPoint?.x ?? e.x,
+          trayPoint?.y ?? e.y,
+          e.items,
+          (id) => send({ kind: "popupResult", tid: e.tid, id }),
+          { group, tid: e.tid },
+        );
+        trayPoint = null;
+      }
+      if (
+        e.kind === "popupClosed" &&
+        currentMenu?.owner?.tid === e.tid &&
+        currentMenu.owner.group === group
+      )
+        dismiss();
+    }
+    void runExecutable(icon.path, {
+      assetsURL: props.assetsURL,
+      audioState,
+      isMuted: () => !!props.muted,
+      locale: props.locale,
+      fileSystem: props.fileSystem,
+      display: area,
+      onOutput: props.onOutput,
+      signal: controller.signal,
+      onShellEvent: events,
+    })
+      .catch((err) => {
+        if (!controller.signal.aborted) (props.onError ?? console.error)(err);
+      })
+      .finally(() => {
+        if (!windows().some(same) && !tasks().some(same))
+          groups.delete(controller);
+      });
+  }
+  function showTask(app: string, event: ButtonEvent) {
+    const wins = applications().get(app)?.windows ?? [];
+    if (wins.length === 1) {
+      hidePreview();
+      activate(wins[0]);
+    } else if (wins.length > 1) openPreview(app, event.currentTarget, 0);
+  }
+  function menuItem(item: MenuItem) {
+    if ((item.flags ?? 0) & 0x800) return <hr />;
+    const label = item.text.replace(/&&|&/g, (m) => (m === "&&" ? "&" : ""));
+    return (
+      <button
+        role="menuitem"
+        disabled={!!((item.flags ?? 0) & 3)}
+        onClick={() => {
+          if (currentMenu && item.children?.length) {
+            currentMenu = { ...currentMenu, items: item.children };
+            setMenu(currentMenu);
+            return;
+          }
+          dismiss(item.id);
+          item.run?.();
+        }}
+      >
+        {(item.flags ?? 0) & 8 ? "✓ " : ""}
+        {label}
+        {item.children?.length ? " ›" : ""}
+      </button>
+    );
+  }
+  return (
+    <div
+      ref={root}
+      class="execute-desktop"
+      onPointerDown={(e) => {
+        if (!e.target.closest(".execute-popup")) dismiss();
+        if (!e.target.closest(".execute-task,.execute-previews")) hidePreview();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && preview()) {
+          const app = preview()!.app;
+          hidePreview();
+          if (e.target.closest(".execute-previews"))
+            root
+              .querySelector<HTMLButtonElement>(
+                `.execute-task[data-app="${CSS.escape(app)}"]`,
+              )
+              ?.focus();
+          e.stopPropagation();
+        }
+        if (e.key === "Escape" && currentMenu) {
+          e.stopPropagation();
+          dismiss();
+        }
+      }}
+    >
+      <main
+        ref={area}
+        class="execute-workarea"
+        aria-label="Desktop"
+        onPointerDown={(e) => {
+          if (e.target === area) select(null);
+        }}
+        onContextMenu={(e) => {
+          if (e.target !== area) return;
+          e.preventDefault();
+          openMenu(e.clientX, e.clientY, [
+            ...(props.desktopMenuItems ?? []).map((item) => ({
+              text: item.label,
+              run: item.onSelect,
+            })),
+            { text: "Sort by name", run: arrange },
+          ]);
+        }}
+      >
+        <For each={icons()}>
+          {(icon) => (
+            <div
+              ref={(el) => (icon.element = el)}
+              class="execute-shortcut"
+              role="button"
+              tabindex={0}
+              aria-label={icon.name()}
+              data-selected={selected() === icon}
+              style={{ left: icon.pos[0] + "px", top: icon.pos[1] + "px" }}
+              onPointerDown={(e) => {
+                if (e.target.tagName === "INPUT") return;
+                select(icon);
+                const el = e.currentTarget,
+                  x = el.offsetLeft,
+                  y = el.offsetTop;
+                drag(el, e, (dx, dy) => position(el, x + dx, y + dy));
+              }}
+              onDblClick={() => launch(icon)}
+              onContextMenu={(e) => iconMenu(e, icon)}
+              onKeyDown={(e) => {
+                if (e.target.tagName === "INPUT") return;
+                if (e.key === "Enter") launch(icon);
+                if (e.key === "Delete") removeIcon(icon);
+                if (e.key === "F2") rename(icon);
+              }}
+            >
+              {createAppIcon(icon.src)}
+              <span>{icon.name()}</span>
+              <input
+                hidden
+                aria-label="Shortcut name"
+                onBlur={(e) => {
+                  const value = e.currentTarget.value.trim();
+                  if (value && value !== icon.name())
+                    props.onShortcutRename?.(icon.path, value);
+                  e.currentTarget.hidden = true;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") e.currentTarget.value = icon.name();
+                  if (["Escape", "Enter"].includes(e.key))
+                    e.currentTarget.blur();
+                }}
+              />
+            </div>
+          )}
+        </For>
+      </main>
+      <footer class="execute-taskbar">
+        <div class="execute-tasks">
+          {props.taskbarStart}
+          <For each={taskSlots()}>
+            {(slot) => {
+              const app = slot.app;
+              const entry = () => applications().get(app);
+              const leaving = () => !entry()?.windows.length;
+              return (
+                <div
+                  class="execute-task-slot"
+                  data-leaving={leaving()}
+                  inert={leaving()}
+                  onAnimationEnd={(e) => {
+                    if (
+                      e.target === e.currentTarget &&
+                      e.animationName === "execute-slot-out"
+                    )
+                      removeClosedSlot(app);
+                  }}
+                >
+                  <button
+                    aria-label={slot.name}
+                    class="execute-task"
+                    data-app={app}
+                    data-stacked={(entry()?.windows.length ?? 0) > 1}
+                    data-active={active()?.app === app}
+                    aria-haspopup="dialog"
+                    aria-expanded={
+                      !previewClosing() &&
+                      preview()?.app === app &&
+                      previewWindows().length > 0
+                        ? "true"
+                        : "false"
+                    }
+                    onPointerEnter={(e) => {
+                      if (e.pointerType !== "touch")
+                        openPreview(app, e.currentTarget, preview() ? 0 : 350);
+                    }}
+                    onPointerLeave={leavePreview}
+                    onContextMenu={(e) => taskContext(app, e)}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        openPreview(app, e.currentTarget, 0);
+                        requestAnimationFrame(() =>
+                          root
+                            .querySelector<HTMLButtonElement>(
+                              ".execute-thumbnail-select",
+                            )
+                            ?.focus(),
+                        );
+                      }
+                    }}
+                    onClick={(e) => showTask(app, e)}
+                  >
+                    {createAppIcon(slot.icon.src)}
+                  </button>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+        <div class="execute-tray" aria-label="Notification area">
+          <For each={tray()}>
+            {(t) => (
+              <button
+                title={t.tip || t.icon.name()}
+                aria-label={t.tip || t.icon.name()}
+                onClick={(e) => t.invoke(e, false)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  t.invoke(e, true);
+                }}
+              >
+                {createAppIcon(t.src || t.icon.src)}
+              </button>
+            )}
+          </For>
+        </div>
+      </footer>
+      {preview() && previewWindows().length > 0 && (
+        <div
+          class="execute-previews"
+          data-leaving={previewClosing()}
+          inert={previewClosing()}
+          onAnimationEnd={(e) => {
+            if (
+              e.target === e.currentTarget &&
+              e.animationName === "execute-flyout-out" &&
+              previewClosing()
+            ) {
+              setPreview(null);
+              setPreviewClosing(false);
+            }
+          }}
+          role="dialog"
+          aria-label="Window previews"
+          style={{
+            "--preview-width": previewWindows().length * 208 + 12 + "px",
+            "--anchor": preview()!.anchor + "%",
+          }}
+          onPointerEnter={() => clearTimeout(previewTimer)}
+          onPointerLeave={leavePreview}
+          onFocusOut={(e) => {
+            if (
+              !keepPreview &&
+              !e.currentTarget.contains(e.relatedTarget as Node | null)
+            )
+              hidePreview();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Tab") keepPreview = false;
+            if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+            e.preventDefault();
+            const items = [
+              ...e.currentTarget.querySelectorAll<HTMLButtonElement>(
+                ".execute-thumbnail-select",
+              ),
+            ];
+            const index = items.findIndex((b) =>
+              b.closest(".execute-thumbnail")?.contains(e.target),
+            );
+            items[
+              (index + (e.key === "ArrowRight" ? 1 : -1) + items.length) %
+                items.length
+            ]?.focus();
+          }}
+        >
+          <For each={previewWindows()}>
+            {(w) => (
+              <WindowThumbnail
+                surface={w}
+                title={w.title || applications().get(w.app)?.task.name || ""}
+                icon={w.captionURL ?? applications().get(w.app)?.task.icon.src}
+                peek={(enabled) => {
+                  if (enabled) peek(w);
+                  else if (peeked === w) peek();
+                }}
+                select={() => {
+                  hidePreview();
+                  activate(w);
+                }}
+                close={() => {
+                  const cards = previewWindows();
+                  if (cards.length > 1) {
+                    keepPreview = true;
+                    clearTimeout(previewTimer);
+                    const index = cards.indexOf(w);
+                    const next =
+                      index + 1 < cards.length ? index + 1 : index - 1;
+                    root
+                      .querySelectorAll<HTMLButtonElement>(
+                        ".execute-thumbnail-select",
+                      )
+                      [next]?.focus({ preventScroll: true });
+                  }
+                  closeWindow(w);
+                }}
+              />
+            )}
+          </For>
+        </div>
+      )}
+      {menu() && (
+        <div
+          class="execute-popup"
+          role="menu"
+          style={{ left: menu()!.x + "px", top: menu()!.y + "px" }}
+          onKeyDown={(e) => {
+            if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
+            e.preventDefault();
+            const buttons = [
+              ...e.currentTarget.querySelectorAll<HTMLButtonElement>(
+                "button:not(:disabled)",
+              ),
+            ];
+            buttons[
+              (buttons.findIndex(
+                (button) => button === document.activeElement,
+              ) +
+                (e.key === "ArrowDown" ? 1 : -1) +
+                buttons.length) %
+                buttons.length
+            ]?.focus();
+          }}
+        >
+          <For each={menu()!.items}>{menuItem}</For>
+        </div>
+      )}
+    </div>
+  );
+}

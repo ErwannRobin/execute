@@ -1,0 +1,483 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "process-services.h"
+#include <stdint.h>
+#include <stddef.h>
+#include "kw_emu.h"
+
+#define EXPORT(n) __attribute__((export_name(n)))
+#include "memory.h"
+#include "services.h"
+#include "builtin-images.h"
+EXPORT("builtinImage") const void *builtin_image(unsigned i) {
+    return i < sizeof(builtin_images)/sizeof(*builtin_images) ? builtin_images[i].data : 0;
+}
+EXPORT("builtinSize") unsigned builtin_size(unsigned i) {
+    return i < sizeof(builtin_images)/sizeof(*builtin_images) ? builtin_images[i].size : 0;
+}
+
+struct execution_cpu {
+    struct execution_cpu *next;
+    uint64_t translation_version;
+    unsigned busy;
+    _Alignas(32) unsigned char storage[KW_CPU_SIZE];
+};
+#define CPU_BYTES ((sizeof(struct execution_cpu) + PAGE-1) & ~(size_t)(PAGE-1))
+static struct execution_cpu first_cpu;
+static struct execution_cpu *cpu_list;
+
+struct guest_thread {
+    struct kw_x64_regs context;
+    uint64_t teb, stack_top;
+    uint32_t pid, tid, return_value;
+    uint64_t icount, tsc_offset;
+    unsigned wine_polls;
+    uint64_t jit_versions[4096];
+};
+static struct guest_thread main_thread;
+
+struct worker_thread {
+    struct guest_thread state;
+    _Alignas(16) unsigned char native_stack[65536];
+};
+#define WORKER_BYTES ((sizeof(struct worker_thread) + PAGE-1) & ~(size_t)(PAGE-1))
+
+__attribute__((import_module("thread"),import_name("current"))) struct guest_thread *current_thread(void);
+__attribute__((import_module("thread"),import_name("setCurrent"))) void set_current_thread(struct guest_thread *);
+#define active current_thread()
+#define regs active->context
+__attribute__((import_module("thread"),import_name("callJit")))
+extern uint64_t call_jit(unsigned,uint64_t,uint64_t,uint64_t,uint64_t);
+uint64_t shared_jit_enter(unsigned slot,uint64_t generation,uint64_t regs_ptr,
+                          uint64_t cpu_ptr,uint64_t irq,uint64_t budget) {
+    if (active->jit_versions[slot] != generation) return UINT64_MAX;
+    return call_jit(slot,regs_ptr,cpu_ptr,irq,budget);
+}
+EXPORT("jitVersions") uint64_t *jit_versions(void) { return active->jit_versions; }
+static uint8_t *ram;
+static uint64_t base, gates;
+
+__attribute__((import_module("browser"), import_name("consoleWrite")))
+void console_write(const uint8_t *bytes, uint32_t length);
+
+
+EXPORT("init") void init(uint64_t image_base, uint64_t entry_pc, uint32_t pid, uint32_t tid) {
+    cpu_list = &first_cpu;
+    struct kw_cpu *cpu = (struct kw_cpu *)first_cpu.storage;
+    set_current_thread(&main_thread);
+    active->pid = pid;
+    active->tid = tid;
+    active->stack_top = EXECUTE_STARTUP_BASE + STARTUP_SIZE;
+    // The first Worker initializes this process and its zero-filled RAM.
+    if (image_base < 65536 || image_base % 65536 || image_base >= (1ull << 47) || entry_pc < image_base || entry_pc >= VA_LIMIT)
+        __builtin_trap();
+    base = image_base;
+    gates = EXECUTE_STARTUP_BASE + EXECUTE_GATE_OFFSET;
+    kw_cpu_init(cpu);
+    wine_vm_init(65536);
+    if (!reserve_startup(EXECUTE_STARTUP_BASE, STARTUP_SIZE) ||
+        !vm_prepare_contiguous(EXECUTE_STARTUP_BASE, STARTUP_SIZE)) __builtin_trap();
+    ram = vm_host(EXECUTE_STARTUP_BASE);
+    kw_set_pgd(cpu, vm_root());
+    kw_x64_load_segment(&regs, 1, 0x33);
+    kw_x64_load_segment(&regs, 2, 0x2b);
+    kw_x64_load_segment(&regs, 0, 0x2b);
+    kw_x64_load_segment(&regs, 3, 0x2b);
+    regs.rflags = 0x202;
+    regs.mxcsr = 0x1f80;
+    regs.fpu_cw = 0x37f;
+    regs.rip = entry_pc;
+    regs.gpr[4] = active->stack_top - 40; // Win64 return PC and shadow space
+}
+/* Page table updates run exclusively. Each CPU flushes before its next slice. */
+static uint64_t mapping_version;
+void invalidate_pages(uint64_t start, uint64_t end) { ++mapping_version; }
+static uint64_t stack_argument(unsigned offset) {
+    uint64_t value=0;
+    for (unsigned i=0;i<8;++i)
+        value |= (uint64_t)*translate(regs.gpr[4]+offset+i,READ) << (8*i);
+    return value;
+}
+WINE_IMPORT("_cputs") int wine_cputs(const char *);
+WINE_IMPORT("strchr") char *wine_strchr(const char *, int);
+WINE_IMPORT("RtlNtStatusToDosErrorNoTeb") uint32_t wine_error(uint32_t);
+EXPORT("guest_console_write") int guest_console_write(uintptr_t va, unsigned length) {
+    unsigned done=0;
+    while (done<length) {
+        unsigned n=PAGE-(va+done)%PAGE;
+        if (n>length-done) n=length-done;
+        console_write(translate(va+done,READ),n);
+        done+=n;
+    }
+    return 1;
+}
+
+WINE_IMPORT("start_process") int start_process(uintptr_t image, uintptr_t stack, size_t size,
+                                              uintptr_t path, uintptr_t command, unsigned pid, unsigned tid, unsigned processors);
+WINE_IMPORT("RtlGetCurrentPeb") uintptr_t current_peb(void);
+WINE_IMPORT("GetCommandLineW") uintptr_t command_line(void);
+WINE_IMPORT("process_heap_handle") uintptr_t process_heap_handle(void);
+#define PATH_OFFSET (48*1024)
+#define CMD_OFFSET (PATH_OFFSET + PAGE)
+unsigned worker_tid(void) { return active->tid; }
+EXPORT("NtCurrentTeb") uintptr_t guest_teb(void) { return active->teb; }
+EXPORT("imageNameVA") uintptr_t image_name_va(void) { return EXECUTE_STARTUP_BASE+PATH_OFFSET; }
+EXPORT("imageName") void *image_name(void) { return ram+PATH_OFFSET; }
+EXPORT("commandBuffer") void *command_buffer(void) {
+
+    // Separate Wine's static data from its downward-growing guest-addressed stack.
+    for (unsigned p=0; p<EXECUTE_GATE_OFFSET; p+=PAGE)
+        if (p != 65536+32768) map_page(EXECUTE_STARTUP_BASE + p, READ|WRITE);
+    map_page(EXECUTE_STARTUP_BASE + EXECUTE_GATE_OFFSET,READ|EXEC);
+    map_page(EXECUTE_STARTUP_BASE + STARTUP_SIZE-PAGE,READ|WRITE);
+    *(uint64_t *)&ram[STARTUP_SIZE-40] = gates;
+    ram[STARTUP_SIZE-2*PAGE] = 0xcc;
+    for (unsigned i = 0; i < IMPORT_COUNT; ++i) {
+        unsigned slot = STARTUP_SIZE-2*PAGE + 2 + 2*i;
+        ram[slot] = 0xcc;
+        ram[slot+1] = 0xc3;
+    }
+    return ram+CMD_OFFSET;
+}
+EXPORT("begin") int begin(unsigned processors) {
+    active->teb = EXECUTE_STARTUP_BASE;
+    prepare_wine(EXECUTE_STARTUP_BASE+65536, gates);
+    regs.gs_base = guest_teb();
+    return start_process(base,active->stack_top,PAGE,EXECUTE_STARTUP_BASE+PATH_OFFSET,EXECUTE_STARTUP_BASE+CMD_OFFSET,active->pid,active->tid,processors);
+}
+EXPORT("enter") void enter(uint64_t pc, uint64_t instance, unsigned dll) {
+    regs.rip = pc;
+    regs.gpr[4] = active->stack_top - 40;
+    *(uint64_t *)&ram[STARTUP_SIZE-40] = gates;
+    regs.gpr[1] = dll ? instance : current_peb();
+    regs.gpr[2] = dll;
+    regs.gpr[8] = dll ? current_peb() : 0;
+}
+WINE_IMPORT("RtlExitUserProcess") __attribute__((noreturn)) void exit_process(uint32_t status);
+
+WINE_IMPORT("CreateProcessW") int create_process(uint64_t,uint64_t,uint64_t,uint64_t,int,unsigned,uint64_t,uint64_t,uint64_t,uint64_t);
+WINE_IMPORT("kernelbase_GetCurrentProcessId") unsigned current_pid(void);
+WINE_IMPORT("kernelbase_GetCurrentThreadId") unsigned current_tid(void);
+WINE_IMPORT("ResumeThread") unsigned resume_thread(uint64_t);
+WINE_IMPORT("WaitForSingleObject") unsigned wait_single(uint64_t,unsigned);
+WINE_IMPORT("GetExitCodeProcess") int get_process_code(uint64_t,uint64_t);
+WINE_IMPORT("CloseHandle") int close_handle(uint64_t);
+WINE_IMPORT("RtlGetLastWin32Error") unsigned last_error(void);
+__attribute__((import_module("browser"),import_name("processRequest")))
+extern unsigned process_request(unsigned op, unsigned handle, unsigned timeout, const void *path,
+                                const void *command, unsigned *values);
+EXPORT("process_call") unsigned process_call(unsigned op, unsigned handle, unsigned timeout,
+                                             uintptr_t path, uintptr_t command, uintptr_t result) {
+    unsigned values[4] = {0};
+    unsigned bytes = op == RPC_PROCESS_CREATE ? 16 : 4;
+    unsigned status = process_request(op,handle,timeout,(void *)path,(void *)command,values);
+    if (!status && result) guest_write(result,values,bytes);
+    return status;
+}
+
+WINE_IMPORT("RtlEnterCriticalSection") unsigned enter_cs(uintptr_t);
+WINE_IMPORT("RtlLeaveCriticalSection") unsigned leave_cs(uintptr_t);
+WINE_IMPORT("CreateThread") uintptr_t create_thread(uint64_t,uint64_t,uint64_t,uint64_t,unsigned,uint64_t);
+WINE_IMPORT("GetExitCodeThread") int get_thread_code(uint64_t,uint64_t);
+WINE_IMPORT("init_guest_thread") void init_guest_thread(uintptr_t,uintptr_t,uintptr_t,uintptr_t,unsigned,unsigned);
+__attribute__((import_module("browser"),import_name("registerThread")))
+extern void register_thread(struct guest_thread *state,unsigned tid,uintptr_t native_stack,uintptr_t wine_stack);
+
+static void release_thread_memory(struct guest_thread *t)
+{
+    size_t size = 0;
+    uintptr_t addr = t->teb;
+    if (wine_vm_call(VM_FREE,UINTPTR_MAX,&addr,&size,0,0x8000,0,NULL)) __builtin_trap();
+
+}
+EXPORT("new_guest_thread") uint32_t new_guest_thread(size_t stack, uintptr_t start, uintptr_t arg,
+                                                     unsigned flags, uintptr_t id, uintptr_t output, uintptr_t teb_out)
+{
+    if (!start || stack > VA_LIMIT) return 0xc000000d;
+    size_t stack_size = stack ? (stack + PAGE-1) & ~(size_t)(PAGE-1) : 65536;
+    /* TEB, Wine shadow stack, and x64 stack use separate regions of this reservation. */
+    size_t size = 0x4000 + 32768 + PAGE + stack_size;
+    uintptr_t allocation = 0;
+    unsigned status = wine_vm_call(VM_ALLOC,UINTPTR_MAX,&allocation,&size,0,0x3000,4,NULL);
+    if (status) return status;
+    begin_mapping();
+    struct worker_thread *worker = vm_frames(WORKER_BYTES);
+    end_mapping();
+    if (!worker) {
+        size_t release = 0;
+        wine_vm_call(VM_FREE,UINTPTR_MAX,&allocation,&release,0,0x8000,0,NULL);
+        return 0xc0000017;
+    }
+    struct guest_thread *t = &worker->state;
+    t->teb = allocation;
+    uintptr_t guard = allocation + 0x4000 + 32768;
+    size_t guard_size = PAGE;
+    unsigned old;
+    status = wine_vm_call(VM_PROTECT,UINTPTR_MAX,&guard,&guard_size,0,0,1,&old);
+    unsigned ids[4] = {0};
+    if (!status) status = process_request(RPC_THREAD_CREATE, flags, 0, NULL,NULL,ids);
+    if (status) {
+        release_thread_memory(t);
+        begin_mapping();
+        vm_release_frames(worker,WORKER_BYTES);
+        end_mapping();
+        return status;
+    }
+    t->pid = active->pid;
+    t->tid = ids[1];
+    t->stack_top = allocation + size;
+    init_guest_thread(allocation,current_peb(),guard+PAGE,t->stack_top,t->pid,t->tid);
+    kw_x64_load_segment(&t->context,1,0x33);
+    kw_x64_load_segment(&t->context,2,0x2b);
+    kw_x64_load_segment(&t->context,0,0x2b);
+    kw_x64_load_segment(&t->context,3,0x2b);
+    t->context.gs_base = allocation;
+    t->context.rflags = 0x202;
+    t->context.mxcsr = 0x1f80;
+    t->context.fpu_cw = 0x37f;
+    t->context.rip = start;
+    t->context.gpr[1] = arg;
+    t->context.gpr[4] = t->stack_top-40;
+    *(uint64_t *)vm_host(t->context.gpr[4]) = gates;
+    uint64_t handle = ids[0];
+    guest_write(output,&handle,8);
+    guest_write(teb_out,&allocation,sizeof(allocation));
+    if (id) guest_write(id,&t->tid,4);
+    register_thread(t,t->tid,(uintptr_t)(worker->native_stack+sizeof(worker->native_stack)),guard);
+    return 0;
+}
+/* The Worker holds the mapping writer lock until this call has returned on
+ * its native stack. Only then can another allocator reuse these pages. */
+EXPORT("freeThread") void free_thread(void) {
+    struct guest_thread *t = active;
+    release_thread_memory(t);
+    vm_release_frames(t,WORKER_BYTES);
+    /* No reader can be scanning the list under the mapping writer lock. */
+    struct execution_cpu **link = &cpu_list;
+    while (*link != &first_cpu) {
+        struct execution_cpu *entry = *link;
+        if (!entry->busy) {
+            *link = entry->next;
+            vm_release_frames(entry,CPU_BYTES);
+            break;
+        }
+        link = &entry->next;
+    }
+}
+
+__attribute__((import_module("browser"),import_name("yieldCpu"))) void yield_cpu(void);
+__attribute__((import_module("browser"),import_name("pollMapping"))) void poll_mapping(void);
+/* Shared with ProcessExecution. Reader count is -1 during a mapping update. */
+struct mapping_control { int32_t readers, writers, exiting_tid; };
+static struct mapping_control mapping;
+EXPORT("mappingControl") struct mapping_control *mapping_control(void) { return &mapping; }
+
+static void mapping_checkpoint(void) {
+    if (__atomic_load_n(&mapping.writers,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&mapping.exiting_tid,__ATOMIC_ACQUIRE)) poll_mapping();
+}
+EXPORT("pollWine") void poll_wine(void) {
+    if (!(++active->wine_polls & 255)) mapping_checkpoint();
+}
+static struct execution_cpu *try_cpu(void) {
+    for (struct execution_cpu *entry=cpu_list; entry; entry=entry->next) {
+        if (!__atomic_exchange_n(&entry->busy,1,__ATOMIC_ACQUIRE)) return entry;
+    }
+    return NULL;
+}
+
+static struct execution_cpu *acquire_cpu(void) {
+    struct execution_cpu *entry = try_cpu();
+    if (entry) return entry;
+
+    /* Simultaneous x86 execution needs another cache. Structural changes
+     * use the mapping lock. The successful fast path needs only one atomic. */
+    begin_mapping();
+    entry = vm_frames(CPU_BYTES);
+    if (entry) {
+        struct kw_cpu *cpu = (struct kw_cpu *)entry->storage;
+        kw_cpu_init(cpu);
+        kw_set_pgd(cpu,vm_root());
+        entry->translation_version = mapping_version;
+        entry->busy = 1;
+        entry->next = cpu_list;
+        cpu_list = entry;
+    } else {
+        entry = try_cpu();
+    }
+    end_mapping();
+    /* Under memory pressure an existing cache becomes available at the next
+     * kw_x64_run boundary. No thread keeps a cache across a wait. */
+    while (!entry) {
+        yield_cpu();
+        entry = try_cpu();
+    }
+    return entry;
+}
+
+extern unsigned execute_x64_run(struct kw_cpu *, struct kw_x64_regs *, uint64_t *tsc_offset);
+
+__attribute__((import_module("browser"), import_name("surfaceOpen"))) int surface_open(uint64_t title,int w,int h,uint64_t cls,uint64_t menu,int width,unsigned style,unsigned ex,unsigned owner,int x,int y);
+__attribute__((import_module("browser"), import_name("registerClass"))) unsigned register_class(uint64_t name,uint64_t proc);
+__attribute__((import_module("browser"), import_name("guiRequest"))) unsigned gui_request(unsigned hwnd,unsigned op,unsigned arg,uint64_t reply);
+__attribute__((import_module("browser"), import_name("surfacePresent"))) void surface_present(unsigned hwnd,uint64_t pixels,uint64_t size);
+WINE_IMPORT("RtlCreateHeap") uintptr_t create_heap(unsigned,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
+__attribute__((import_module("browser"),import_name("ticks"))) extern unsigned display_ticks(void);
+__attribute__((import_module("browser"),import_name("audioBuffer"))) extern unsigned display_audio(unsigned,uint64_t);
+WINE_IMPORT("RtlSetLastWin32Error") void set_error(unsigned);
+__attribute__((import_module("browser"),import_name("fileOpen"))) int file_open(uint64_t path,int wide,unsigned access,unsigned share,unsigned mode,unsigned *last_error);
+__attribute__((import_module("browser"),import_name("fileWrite"))) int file_write(unsigned handle,uint64_t src,unsigned count,uint64_t written);
+__attribute__((import_module("browser"),import_name("fileRead"))) int file_read(unsigned handle,uint64_t dest,unsigned count,uint64_t bytes_read);
+__attribute__((import_module("browser"),import_name("fileClose"))) int file_close(unsigned handle);
+static int step(int single_slice) {
+    mapping_checkpoint();
+    unsigned event;
+    for (;;) {
+        struct execution_cpu *entry = acquire_cpu();
+        struct kw_cpu *cpu = (struct kw_cpu *)entry->storage;
+        if (entry->translation_version != mapping_version) {
+            kw_flush_tlb_all(cpu);
+            entry->translation_version = mapping_version;
+        }
+        cpu->budget = 50000;
+        cpu->icount = active->icount;
+        event = execute_x64_run(cpu,&regs,&active->tsc_offset);
+        active->icount = cpu->icount;
+        struct kw_event detail = cpu->ev;
+        __atomic_store_n(&entry->busy,0,__ATOMIC_RELEASE);
+        if (event == KW_EV_FAULT) guest_fault(detail.addr,1u << detail.access);
+        if (event != KW_EV_BUDGET) break;
+        yield_cpu();
+        if (single_slice) return 0;
+    }
+
+    if (event != KW_EV_BREAKPOINT) return -(int)event;
+    uint64_t slot = regs.rip - 1 - gates;
+    if (slot == 0) {
+        active->return_value = (uint32_t)regs.gpr[0];
+        return 2;
+    }
+    if (slot < 2 || slot % 2 || slot > 2*IMPORT_COUNT) return -KW_EV_BREAKPOINT;
+    const char *str = (const char *)(uintptr_t)regs.gpr[1];
+    switch ((slot-2)/2) {
+    case DISPLAY_CLASS: regs.gpr[0]=register_class(regs.gpr[1],regs.gpr[2]); break;
+    case INIT_WOW_TEB:
+        regs.tls_base[0] = regs.gpr[1];
+        regs.tls_limit[0] = 0xfffff;
+        regs.tls_flags[0] = 0x80000051;
+        kw_x64_load_segment(&regs,4,0x63);
+        break;
+    case SURFACE_OPEN32:
+    case SURFACE_OPEN: regs.gpr[0]=surface_open(regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],stack_argument(40), (slot-2)/2 == SURFACE_OPEN32 ? 4 : 8,stack_argument(48),stack_argument(56),stack_argument(64),stack_argument(72),stack_argument(80)); break;
+    case GUI_REQUEST: regs.gpr[0]=gui_request(regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9]); break;
+    case SURFACE_PRESENT: surface_present(regs.gpr[1],regs.gpr[2],regs.gpr[8]); break;
+    case ENTER_CS: regs.gpr[0] = enter_cs(regs.gpr[1]); break;
+    case LEAVE_CS: regs.gpr[0] = leave_cs(regs.gpr[1]); break;
+    case CREATE_THREAD:
+        regs.gpr[0] = create_thread(regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],stack_argument(40),stack_argument(48));
+        break;
+    case GET_THREAD_CODE: regs.gpr[0] = get_thread_code(regs.gpr[1],regs.gpr[2]); break;
+    case EXIT_THREAD: active->return_value = (uint32_t)regs.gpr[1]; return 3;
+    case CREATE_PROCESS:
+        regs.gpr[0] = create_process(regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],stack_argument(40),
+            stack_argument(48),stack_argument(56),stack_argument(64),stack_argument(72),stack_argument(80));
+        break;
+    case CURRENT_PID: regs.gpr[0] = current_pid(); break;
+    case CURRENT_TID: regs.gpr[0] = current_tid(); break;
+    case RESUME_THREAD: regs.gpr[0] = resume_thread(regs.gpr[1]); break;
+    case WAIT_SINGLE: regs.gpr[0] = wait_single(regs.gpr[1],regs.gpr[2]); break;
+    case GET_EXIT_CODE: regs.gpr[0] = get_process_code(regs.gpr[1],regs.gpr[2]); break;
+    case OPEN_FILE_A:
+    case OPEN_FILE_W: {
+        unsigned mode=stack_argument(40), last=0;
+        int result=regs.gpr[1] ? file_open(regs.gpr[1],(slot-2)/2==OPEN_FILE_W,regs.gpr[2],regs.gpr[8],mode,&last) : -87;
+        if (result<0 || mode==2 || mode==4) set_error(result<0 ? (unsigned)-result : last);
+        regs.gpr[0] = result<0 ? UINT64_MAX : (unsigned)result;
+        break;
+    }
+    case WRITE_FILE:
+    case READ_FILE: {
+        int error = stack_argument(40) || !regs.gpr[9] ? 87 :
+            ((slot-2)/2==WRITE_FILE ? file_write : file_read)(regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9]);
+        if (error) set_error(error);
+        regs.gpr[0] = !error;
+        break;
+    }
+    case CLOSE_HANDLE:
+        if ((regs.gpr[1] & 0xc0000003u)==0x40000001u) {
+            int error=file_close(regs.gpr[1]);
+            if(error) set_error(error);
+            regs.gpr[0]=!error;
+        } else regs.gpr[0] = close_handle(regs.gpr[1]);
+        break;
+    case LAST_ERROR: regs.gpr[0] = last_error(); break;
+    case CPUTS: regs.gpr[0] = (uint32_t)wine_cputs(str); break;
+    case STRCHR: regs.gpr[0] = (uintptr_t)wine_strchr(str, (int)regs.gpr[2]); break;
+    case GET_PEB: regs.gpr[0] = current_peb(); break;
+    case GET_CMDLINE: regs.gpr[0] = command_line(); break;
+    case NT_ALLOC:
+        regs.gpr[0]=nt_memory_call(VM_ALLOC,regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],
+                                   stack_argument(40),stack_argument(48));
+        break;
+    case NT_PROTECT:
+        regs.gpr[0]=nt_memory_call(VM_PROTECT,regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],
+                                   stack_argument(40),0);
+        break;
+    case NT_FREE:
+        regs.gpr[0]=nt_memory_call(VM_FREE,regs.gpr[1],regs.gpr[2],regs.gpr[8],regs.gpr[9],0,0);
+        break;
+    case HEAP_CREATE: regs.gpr[0]=create_heap(regs.gpr[1] | (regs.gpr[8] ? 0 : 2),0,regs.gpr[8],regs.gpr[2],0,0); break;
+    case DISPLAY_INDEXED: {
+        struct { uintptr_t dst,src,palette; int w,h,dst_stride,src_stride,sw,sh; } copy;
+        guest_read(&copy,regs.gpr[1],sizeof(copy));
+        if(copy.w<=0 || copy.h<=0 || copy.w>16384 || copy.h>16384 || copy.sw<=0 || copy.sh<=0 || copy.sw>16384 || copy.sh>16384) break;
+        uint32_t palette[256],pixels[256];
+        uint8_t indexes[16384];
+        guest_read(palette,copy.palette,sizeof(palette));
+        int previous=-1;
+        for(int row=0;row<copy.h;row++) {
+            int sy=row*copy.sh/copy.h;
+            if(sy!=previous)guest_read(indexes,copy.src+(int64_t)sy*copy.src_stride,copy.sw);
+            previous=sy;
+            for(int x=0;x<copy.w;x+=256) {
+                unsigned n=copy.w-x<256 ? copy.w-x : 256;
+                if(copy.sw==copy.w) {
+                    for(unsigned i=0;i<n;i++)pixels[i]=palette[indexes[x+i]];
+                } else {
+                    for(unsigned i=0;i<n;i++)pixels[i]=palette[indexes[(x+i)*copy.sw/copy.w]];
+                }
+                guest_write(copy.dst+4*x,pixels,4*n);
+            }
+            copy.dst+=copy.dst_stride;
+        }
+        break;
+    }
+    case DISPLAY_TICKS: regs.gpr[0]=display_ticks(); break;
+    case DISPLAY_AUDIO: regs.gpr[0]=display_audio(regs.gpr[1],regs.gpr[2]); break;
+    case GET_HEAP: regs.gpr[0]=process_heap_handle(); break;
+    case HEAP_ALLOC: regs.gpr[0]=heap_alloc(regs.gpr[1],regs.gpr[2],regs.gpr[8]); break;
+    case HEAP_FREE: regs.gpr[0]=heap_free(regs.gpr[1],regs.gpr[2],regs.gpr[8]); break;
+    case HEAP_SIZE: regs.gpr[0]=heap_size(regs.gpr[1],regs.gpr[2],regs.gpr[8]); break;
+    case DOS_ERROR: regs.gpr[0]=wine_error(regs.gpr[1]); break;
+    case EXIT_PROCESS: exit_process((uint32_t)regs.gpr[1]);
+    }
+    return 0;
+}
+EXPORT("step") int worker_step(void) { return step(1); }
+EXPORT("exitCode") uint32_t get_exit_code(void) { return active->return_value; }
+EXPORT("pc") uint64_t get_pc(void) { return regs.rip; }
+
+EXPORT("enter_dll") int enter_dll(uint64_t pc, uint64_t image, unsigned reason, uint64_t reserved) {
+    struct kw_x64_regs saved = regs;
+    regs.rip = pc;
+    regs.gpr[4] = ((saved.gpr[4]-32) & ~(uint64_t)15) - 40;
+    guest_write(regs.gpr[4],&gates,8);
+    regs.gpr[1] = image;
+    regs.gpr[2]=reason;
+    regs.gpr[8]=reserved;
+    for (unsigned i=0;i<1000;++i) {
+        int result=step(0);
+        if (result==2) { regs = saved; return active->return_value!=0; }
+        if (result) __builtin_trap();
+    }
+    __builtin_trap();
+}

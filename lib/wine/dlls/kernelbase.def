@@ -1,0 +1,11 @@
+LIBRARY kernelbase.dll
+EXPORTS
+FindResourceA
+FindResourceW
+LoadResource
+LockResource
+SizeofResource
+FreeResource
+GetACP
+MultiByteToWideChar
+WideCharToMultiByte

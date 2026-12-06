@@ -1,0 +1,302 @@
+#include "memory.h"
+void *memcpy(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+
+#define EXPORT(n) __attribute__((export_name(n)))
+#define ACCESS_VIOLATION 0xc0000005u
+
+static int has_access(uintptr_t,size_t,unsigned);
+void lock_guest_atomic(void);
+void unlock_guest_atomic(void);
+EXPORT("lockAtomic") void lock_atomic(void) { lock_guest_atomic(); }
+EXPORT("unlockAtomic") void unlock_atomic(void) { unlock_guest_atomic(); }
+EXPORT("guestCas128") int guest_cas128(uintptr_t dest, uint64_t high, uint64_t low, uintptr_t expected) {
+    uint64_t *value = guest_span(dest,0,16,READ|WRITE);
+    uint64_t compare[2];
+    guest_read(compare,expected,sizeof(compare));
+    if (!has_access(expected,sizeof(compare),WRITE)) guest_fault(expected,WRITE);
+    lock_guest_atomic();
+    int equal = value[0] == compare[0] && value[1] == compare[1];
+    if (equal) { value[0] = low; value[1] = high; }
+    else {
+        compare[0]=value[0];
+        compare[1]=value[1];
+        guest_write(expected,compare,sizeof(compare));
+    }
+    unlock_guest_atomic();
+    return equal;
+}
+
+/* Runs under the process mapping writer lock. Free runs are kept in address order
+ * so a PE image or a single commit can obtain contiguous frames. */
+struct run { size_t bytes; struct run *next; };
+static struct run *available;
+
+void vm_release_frames(void *memory, size_t bytes) {
+    struct run *r = memory, **link = &available, *prev = NULL;
+    while (*link && (uintptr_t)*link < (uintptr_t)r) { prev = *link; link = &prev->next; }
+    r->bytes = bytes;
+    r->next = *link;
+    *link = r;
+    if (r->next && (char *)r + bytes == (char *)r->next) {
+        r->bytes += r->next->bytes;
+        r->next = r->next->next;
+    }
+    if (prev && (char *)prev + prev->bytes == (char *)r) {
+        prev->bytes += r->bytes;
+        prev->next = r->next;
+    }
+}
+void *vm_frames(size_t bytes) {
+    struct run **link = &available;
+    while (*link && (*link)->bytes < bytes) link = &(*link)->next;
+    void *memory;
+    if (*link) {
+        struct run saved = **link;
+        memory = *link;
+        *link = saved.next;
+        if (saved.bytes > bytes) vm_release_frames((char *)memory+bytes, saved.bytes-bytes);
+        memset(memory,0,bytes);
+    } else {
+        size_t blocks = (bytes+65535)/65536;
+        size_t page = __builtin_wasm_memory_grow(0,blocks);
+        if (page == SIZE_MAX) return NULL;
+        memory = (void *)(page*65536);
+        if (blocks*65536 > bytes) vm_release_frames((char *)memory+bytes,blocks*65536-bytes);
+    }
+    /* memory.grow supplies zero-filled pages. */
+    return memory;
+}
+
+static _Alignas(PAGE) uint64_t root[512];
+struct leaf { uint64_t entries[512]; uint8_t protection[512]; };
+uintptr_t vm_root(void) { return (uintptr_t)root; }
+static void *physical(uint64_t entry) { return (void *)((entry >> 10) << 12); }
+static uint64_t encode(void *ptr) { return ((uintptr_t)ptr >> 12) << 10; }
+
+static struct leaf *lookup(uintptr_t va, int create) {
+    if (va >= VA_LIMIT) return NULL;
+    uint64_t *table = root;
+    for (unsigned shift = 39; shift >= 21; shift -= 9) {
+        uint64_t *entry = &table[(va >> shift) & 511];
+        if (!*entry) {
+            if (!create) return NULL;
+            void *node = vm_frames(shift == 21 ? 2*PAGE : PAGE);
+            if (!node) return NULL;
+            *entry = encode(node) | 1;
+        }
+        table = physical(*entry);
+    }
+    return (struct leaf *)table;
+}
+uint8_t *vm_protections(uintptr_t slab) {
+    struct leaf *leaf = lookup(slab << 21,0);
+    return leaf ? leaf->protection : NULL;
+}
+static uint64_t *pte(uintptr_t va) {
+    struct leaf *leaf = lookup(va,0);
+    return leaf ? &leaf->entries[(va >> 12)&511] : NULL;
+}
+void *vm_host(uintptr_t va) {
+    uint64_t *p = pte(va);
+    return p && *p ? (char *)physical(*p)+(va%PAGE) : NULL;
+}
+static void clear_table(uint64_t *,unsigned,uintptr_t,uintptr_t,int);
+
+static int prepare_frames(uintptr_t va,size_t size,int contiguous) {
+    uintptr_t end=va+size;
+    if (va>=VA_LIMIT || size>VA_LIMIT-va)
+        return 0;
+    /* Even if every existing Wasm page could back this range, a single
+     * commit larger than linear memory needs at least this much growth. */
+    size_t current = __builtin_wasm_memory_size(0) * 65536;
+    if (!contiguous && size > current) {
+        size_t blocks = (size-current+65535)/65536;
+        size_t start = __builtin_wasm_memory_grow(0,blocks);
+        if (start == SIZE_MAX) return 0;
+        vm_release_frames((void *)(start*65536),blocks*65536);
+    }
+    for (uintptr_t pos=va; pos<end;) {
+        if (!lookup(pos,1)) goto failed;
+        uintptr_t next=((pos>>21)+1)<<21;
+        pos=next<end ? next : end;
+    }
+    for (uintptr_t pos=va; pos<end;) {
+        if (*pte(pos)) { pos+=PAGE; continue; }
+        uintptr_t first=pos;
+        do { pos+=PAGE; } while (pos<end && !*pte(pos));
+        while (first<pos) {
+            size_t bytes=pos-first;
+            if (!contiguous && available) {
+                size_t largest = 0;
+                for (struct run *r=available; r && largest<bytes; r=r->next)
+                    if (r->bytes > largest) largest=r->bytes;
+                if (largest < bytes) bytes=largest;
+            }
+            uint8_t *frames;
+            while (!(frames=vm_frames(bytes))) {
+                if (contiguous || bytes==PAGE) goto failed;
+                bytes=((bytes/PAGE+1)/2)*PAGE;
+            }
+            for (size_t i=0; i<bytes; i+=PAGE)
+                *pte(first+i)=encode(frames+i);
+            first+=bytes;
+        }
+    }
+    return 1;
+failed:
+    clear_table(root,39,va,end,1);
+    return 0;
+}
+int vm_prepare(uintptr_t va,size_t size) { return prepare_frames(va,size,0); }
+int vm_prepare_contiguous(uintptr_t va,size_t size) { return prepare_frames(va,size,1); }
+void vm_install(uintptr_t va, unsigned prot, unsigned rights) {
+    struct leaf *leaf=lookup(va,0);
+    unsigned idx=(va>>12)&511;
+    uint64_t frame=leaf->entries[idx] & ~UINT64_C(1023);
+    if (!frame) __builtin_trap();
+    leaf->entries[idx]=frame | (rights ? 0xd1 | (rights<<1) : 0);
+    leaf->protection[idx]=prot;
+}
+static void clear_table(uint64_t *table,unsigned shift,uintptr_t pos,uintptr_t end,int pending_only) {
+    while (pos < end) {
+        uintptr_t next=((pos>>shift)+1)<<shift;
+        if (next>end) next=end;
+        unsigned idx=(pos>>shift)&511;
+        if (table[idx]) {
+            void *child=physical(table[idx]);
+            if (shift==12 && (!pending_only || !((struct leaf *)table)->protection[idx])) {
+                ((struct leaf *)table)->protection[idx]=0;
+                vm_release_frames(child,PAGE);
+                table[idx]=0;
+            } else if (shift>12) {
+                clear_table(child,shift-9,pos,next,pending_only);
+                uint64_t *entries=child;
+                unsigned i=0;
+                while (i<512 && !entries[i]) ++i;
+                if (i==512) { vm_release_frames(child,shift==21 ? 2*PAGE : PAGE); table[idx]=0; }
+            }
+        }
+        pos=next;
+    }
+}
+void vm_clear(uintptr_t va,size_t size) { clear_table(root,39,va,va+size,0); }
+static int has_access(uintptr_t va,size_t bytes,unsigned rights) {
+    if (!bytes || va>=VA_LIMIT || bytes>VA_LIMIT-va) return 0;
+    uintptr_t last=(va+bytes-1)/PAGE;
+    for (uintptr_t page=va/PAGE; page<=last; ++page) {
+        uint64_t *e=pte(page*PAGE);
+        if (!e || ((*e>>1)&rights)!=rights) return 0;
+    }
+    return 1;
+}
+uint8_t *translate(uint64_t va, unsigned access) {
+    uint64_t *e=pte(va);
+    if (!e || ((*e>>1)&access)!=access) guest_fault(va,access);
+    return (uint8_t *)physical(*e)+va%PAGE;
+}
+uint32_t nt_memory_call(unsigned op, uint64_t process, uint64_t ap, uint64_t a3,
+                        uint64_t a4, uint64_t a5, uint64_t a6) {
+    uintptr_t sp=op==VM_ALLOC ? a4 : a3;
+    if (!has_access(ap,8,READ|WRITE) || !has_access(sp,8,READ|WRITE) ||
+        (op==VM_PROTECT && !has_access(a5,4,WRITE))) return ACCESS_VIOLATION;
+    uintptr_t addr, size;
+    guest_read(&addr,ap,8);
+    guest_read(&size,sp,8);
+    unsigned old=~0u;
+    unsigned status=wine_vm_call(op,process,&addr,&size,a3,op==VM_ALLOC ? a5 : a4,
+                                 op==VM_ALLOC ? a6 : a4,&old);
+    /* Wine may return PAGE_NOACCESS through old even when protection fails.
+     * A successful call may also have revoked write access to its own outputs. */
+    if (!status) {
+        if (!has_access(ap,8,WRITE) || !has_access(sp,8,WRITE)) return ACCESS_VIOLATION;
+        guest_write(ap,&addr,8);
+        guest_write(sp,&size,8);
+    }
+    if (op==VM_PROTECT && old!=~0u) {
+        if (!has_access(a5,4,WRITE)) return ACCESS_VIOLATION;
+        guest_write(a5,&old,4);
+    }
+    return status;
+}
+
+static void validate(uintptr_t va,size_t size,unsigned access) {
+    if (size && !has_access(va,size,access)) guest_fault(va,access);
+}
+static size_t chunk(uintptr_t va,size_t left) {
+    size_t remain = PAGE-va%PAGE;
+    return remain < left ? remain : left;
+}
+void guest_read(void *out,uintptr_t va,size_t size) {
+    validate(va,size,READ);
+    for (size_t n; size; va+=n,size-=n) {
+        n=chunk(va,size);
+        memcpy(out,vm_host(va),n);
+        out=(char *)out+n;
+    }
+}
+void guest_write(uintptr_t va,const void *in,size_t size) {
+    validate(va,size,WRITE);
+    for (size_t n; size; va+=n,size-=n) {
+        n=chunk(va,size);
+        memcpy(vm_host(va),in,n);
+        in=(const char *)in+n;
+    }
+}
+EXPORT("gather") uint64_t gather(uintptr_t addr,uintptr_t off,unsigned width) {
+    uint64_t value=0;
+    if (addr+off<addr || width>8) guest_fault(addr,READ);
+    guest_read(&value,addr+off,width);
+    return value;
+}
+EXPORT("scatter") void scatter(uintptr_t addr,uintptr_t off,unsigned width,uint64_t value) {
+    if (addr+off<addr || width>8) guest_fault(addr,WRITE);
+    guest_write(addr+off,&value,width);
+}
+EXPORT("guestSpan") void *guest_span(uintptr_t address,uintptr_t offset,size_t size,unsigned access) {
+    uintptr_t va=address+offset;
+    if (va>=address && size && size<=PAGE-va%PAGE) return translate(va,access);
+    if (va<address || !has_access(va,size,access)) guest_fault(va,access);
+    uint8_t *first=vm_host(va);
+    for (size_t n=PAGE-va%PAGE; n<size; n+=PAGE)
+        if (vm_host(va+n)!=first+n) guest_fault(va+n,access);
+    return first;
+}
+EXPORT("memset") uintptr_t heap_memset(uintptr_t va,int value,size_t size) {
+    validate(va,size,WRITE);
+    for (size_t i=0,n; i<size; i+=n) {
+        n=chunk(va+i,size-i);
+        memset(vm_host(va+i),value,n);
+    }
+    return va;
+}
+EXPORT("NtAllocateVirtualMemory") unsigned heap_nt_alloc(uintptr_t process, uintptr_t address,
+        uintptr_t zero_bits, uintptr_t size, unsigned flags, unsigned protection) {
+    return nt_memory_call(VM_ALLOC, process, address, zero_bits, size, flags, protection);
+}
+EXPORT("NtFreeVirtualMemory") unsigned heap_nt_free(uintptr_t process, uintptr_t address,
+        uintptr_t size, unsigned flags) {
+    return nt_memory_call(VM_FREE, process, address, size, flags, 0, 0);
+}
+
+EXPORT("NtProtectVirtualMemory") unsigned wine_protect(uintptr_t process, uintptr_t address,
+        uintptr_t size, unsigned prot, uintptr_t old) {
+    return nt_memory_call(VM_PROTECT, process, address, size, prot, old, 0);
+}
+EXPORT("memcpy") uintptr_t guest_memcpy(uintptr_t dst, uintptr_t src, size_t size) {
+    validate(dst,size,WRITE);
+    validate(src,size,READ);
+    for (size_t i=0,n; i<size; i+=n) {
+        n=chunk(dst+i,chunk(src+i,size-i));
+        memcpy(vm_host(dst+i),vm_host(src+i),n);
+    }
+    return dst;
+}
+
+/* The image loader fixes up read-only IATs before any guest thread runs. */
+__attribute__((export_name("bindI386Slot"))) void bind_i386_slot(uintptr_t va,uint32_t address)
+{
+    uint8_t *bytes[4];
+    for (unsigned i=0;i<4;++i) bytes[i]=translate(va+i,READ);
+    for (unsigned i=0;i<4;++i) *bytes[i]=(uint8_t)(address>>(8*i));
+}

@@ -1,0 +1,240 @@
+/* Worker transport for the Wine 11.23 process, thread and wait objects. */
+#include "../../process/process-services.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ntstatus.h"
+#include "process.h"
+#include "request.h"
+#include "handle.h"
+#include "file.h"
+#include <limits.h>
+#include "winuser.h"
+#include "user.h"
+#include "ntuser.h"
+
+#define EXPORT(n) __attribute__((export_name(n)))
+#define QUERY PROCESS_QUERY_LIMITED_INFORMATION
+#define THREAD_QUERY THREAD_QUERY_LIMITED_INFORMATION
+#define RESUME THREAD_SUSPEND_RESUME
+static const struct object_ops process_ops, thread_ops, startup_info_ops, event_sync_ops;
+static struct list process_list = LIST_INIT(process_list), thread_list = LIST_INIT(thread_list);
+static struct list object_list = LIST_INIT(object_list);
+struct type_descr no_type;
+struct thread *current;
+unsigned global_error;
+static unsigned running_processes, user_processes;
+static struct timeout_user *shutdown_timeout;
+#define user_shared_data NULL
+#define user_shared_data_timeout 0
+#define get_keyed_event_obj(...) NULL
+#define debug_level 0
+#define get_inproc_device_fd() (-1)
+#define create_inproc_internal_sync(m,s) NULL
+#define native_machine IMAGE_FILE_MACHINE_AMD64
+#define get_page_size() 4096
+#define get_reply_max_size() 0
+#define set_reply_data(...) __builtin_trap()
+#define thread_get_impersonation_token(t) NULL
+#define resume_delayed_debug_events(t) ((void)0)
+#define generate_debug_event(t,k,p) ((void)0)
+#define free_kernel_objects(o) ((void)0)
+#define unlink_named_object(o) ((void)0)
+
+/* Browser endpoints replace Unix descriptors. Console devices, jobs and APCs are outside this profile. */
+#define cancel_terminating_thread_asyncs(t) ((void)0)
+static void gui_thread_cleanup(struct thread *);
+#define cleanup_thread(t) gui_thread_cleanup(t)
+#define kill_console_processes(t,c) ((void)0)
+#define abandon_mutexes(t) ((void)0)
+#define send_thread_signal(t,s) ((void)0)
+#define close_process_desktop(p) ((void)0)
+#define cancel_terminating_process_asyncs(p) ((void)0)
+
+#define free_mapped_views(p) ((void)0)
+#define free_process_user_handles(p) ((void)0)
+#define remove_process_locks(p) ((void)0)
+#define finish_process_tracing(p) ((void)0)
+#define release_job_process(p) ((void)0)
+static void start_sigkill_timer(struct process *p) {
+    --running_processes;
+    if (!p->is_system) --user_processes;
+}
+void *mem_alloc(size_t size) {
+    void *p = calloc(1,size);
+    if (!p) set_error(STATUS_NO_MEMORY);
+    return p;
+}
+
+static void process_killed(struct process *);
+__attribute__((import_module("transport"),import_name("wake")))
+extern void transport_wake(unsigned tid, unsigned status);
+static int send_thread_wakeup(struct thread *t, client_ptr_t cookie, int status) {
+    if (cookie) transport_wake(t->id,status);
+    return 0;
+}
+#include "wine-server.inc"
+
+static const struct object_ops process_ops = {.size=sizeof(struct process), .type=&process_type, .get_sync=process_get_sync, .destroy=process_destroy};
+static const struct object_ops thread_ops = {.size=sizeof(struct thread), .type=&thread_type, .get_sync=thread_get_sync, .destroy=thread_destroy};
+static const struct object_ops startup_info_ops = {.size=sizeof(struct startup_info), .type=&no_type, .get_sync=startup_info_get_sync, .destroy=startup_info_destroy};
+struct type_descr process_type, thread_type;
+static unsigned result[5];
+#include "gui.c"
+EXPORT("result") unsigned *get_result(void) { return result; }
+
+/* One live host Worker holds one reference to its initial thread. */
+EXPORT("create") unsigned create(unsigned parent_tid)
+{
+    current = parent_tid ? get_ptid_entry(parent_tid) : NULL;
+    clear_error();
+    if (current) {
+        struct new_process_request request = {.machine=IMAGE_FILE_MACHINE_AMD64,.access=SYNCHRONIZE|QUERY};
+        struct new_process_reply child = {0};
+        req_new_process(&request,&child);
+        struct new_thread_reply initial = {0};
+        if (!get_error())
+            req_new_thread(&(struct new_thread_request){.process=child.handle,.access=SYNCHRONIZE|THREAD_QUERY|RESUME,
+                .flags=THREAD_CREATE_FLAGS_CREATE_SUSPENDED},&initial);
+        if (get_error()) {
+            unsigned status = get_error();
+            if (child.pid) {
+                struct process *p = get_ptid_entry(child.pid);
+                if (p) set_process_startup_state(p,STARTUP_ABORTED);
+            }
+            if (child.info) close_handle(current->process,child.info);
+            if (child.handle) close_handle(current->process,child.handle);
+            return status;
+        }
+        result[0]=child.handle; result[1]=initial.handle; result[2]=child.pid; result[3]=initial.tid; result[4]=child.info;
+        return 0;
+    }
+
+    /* A root Worker has no Windows parent to issue a creation request. */
+    struct process *p = create_process(-1,NULL,0,NULL,NULL,NULL,0,NULL);
+    if (!p) return get_error();
+    struct thread *t = create_thread(-1,p,NULL);
+    if (t) {
+        add_process_thread(p,t);
+        result[0]=result[1]=result[4]=0;
+        result[2]=p->id;
+        result[3]=t->id;
+    }
+    release_object(p);
+    return t ? 0 : STATUS_NO_MEMORY;
+}
+/* With no handles, WAIT_ALL is the initial suspended-thread gate. */
+static unsigned worker_wait(unsigned handle, unsigned count, unsigned ms)
+{
+    union select_op op = {.wait={.op=SELECT_WAIT_ALL,.handles={handle}}};
+    abstime_t deadline = ms == INFINITE ? TIMEOUT_INFINITE : timeout_to_abstime(-(timeout_t)ms * 10000);
+    select_on(&op,offsetof(union select_op,wait.handles) + count*sizeof(obj_handle_t),1,0,deadline);
+    return get_error();
+}
+EXPORT("waitStartup") unsigned wait_startup(unsigned parent, unsigned handle)
+{
+    current = get_ptid_entry(parent);
+    return worker_wait(handle,1,INFINITE);
+}
+EXPORT("collectStartup") unsigned collect_startup(unsigned parent, unsigned handle, unsigned ph, unsigned th)
+{
+    current = get_ptid_entry(parent);
+    struct get_new_process_info_request request = {.info=handle};
+    struct get_new_process_info_reply reply = {0};
+    req_get_new_process_info(&request, &reply);
+    close_handle(current->process,handle);
+    if (reply.success) return 0;
+    close_handle(current->process,ph);
+    close_handle(current->process,th);
+    return reply.exit_code ? reply.exit_code : 0xc00000e5;
+}
+EXPORT("ready") unsigned ready(unsigned tid)
+{
+    current = get_ptid_entry(tid);
+    set_process_startup_state(current->process,STARTUP_DONE);
+    return worker_wait(0,0,INFINITE);
+}
+EXPORT("pollTimeouts") int poll_timeouts(timeout_t utc, timeout_t monotonic)
+{
+    current_time = utc;
+    monotonic_time = monotonic;
+    return get_next_timeout(NULL);
+}
+EXPORT("finishProcess") void finish_process(unsigned pid, unsigned status)
+{
+    struct process *p = get_ptid_entry(pid);
+    terminate_process(p,NULL,(int)status);
+}
+static int last_thread(void)
+{
+    struct get_thread_info_reply reply = {0};
+    req_get_thread_info(&(struct get_thread_info_request){.handle=~1u}, &reply);
+    return !!(reply.flags & GET_THREAD_INFO_FLAG_LAST);
+}
+EXPORT("liveThread") int live_thread(unsigned pid, unsigned tid)
+{
+    struct thread *thread = get_ptid_entry(tid);
+    return thread && thread->obj.ops == &thread_ops && thread->process->id == pid && thread->state == RUNNING;
+}
+EXPORT("call") unsigned call(unsigned tid, unsigned op, unsigned handle, unsigned timeout)
+{
+    current = get_ptid_entry(tid);
+    struct process *p = current->process;
+    if (op == RPC_THREAD_IS_LAST) { result[0] = last_thread(); return 0; }
+    if (op == RPC_THREAD_CREATE) {
+        struct new_thread_reply reply = {0};
+        clear_error();
+        req_new_thread(&(struct new_thread_request){.process=~0u,.access=SYNCHRONIZE|THREAD_QUERY|RESUME,
+            .flags=handle}, &reply);
+        result[0]=reply.handle;
+        result[1]=reply.tid;
+        return get_error();
+    }
+    if (op == RPC_THREAD_START) return worker_wait(0,0,INFINITE);
+    if (op == RPC_THREAD_EXIT) {
+        result[0] = last_thread();
+        if (!result[0]) {
+            clear_error();
+            struct terminate_thread_reply reply = {0};
+            req_terminate_thread(&(struct terminate_thread_request){.handle=handle,.exit_code=timeout},&reply);
+            if (!reply.self) return get_error();
+            kill_thread(current,0);
+        }
+        return 0;
+    }
+    clear_error();
+    switch (op) {
+    case RPC_PROCESS_TERMINATE: {
+        struct terminate_process_reply reply = {0};
+        req_terminate_process(&(struct terminate_process_request){.handle=handle,.exit_code=timeout}, &reply);
+        result[0] = reply.exit_code;
+        break;
+    }
+    case RPC_OBJECT_CLOSE:
+        req_close_handle(&(struct close_handle_request){.handle=handle},NULL);
+        break;
+    case RPC_THREAD_RESUME: {
+        struct resume_thread_reply reply = {0};
+        req_resume_thread(&(struct resume_thread_request){.handle=handle}, &reply);
+        result[0] = reply.count;
+        break;
+    }
+    case RPC_PROCESS_EXIT_CODE: {
+        struct get_process_info_reply reply = {0};
+        req_get_process_info(&(struct get_process_info_request){.handle=handle}, &reply);
+        result[0] = reply.exit_code;
+        break;
+    }
+    case RPC_THREAD_EXIT_CODE: {
+        struct get_thread_info_reply reply = {0};
+        req_get_thread_info(&(struct get_thread_info_request){.handle=handle}, &reply);
+        result[0] = reply.exit_code;
+        break;
+    }
+    case RPC_OBJECT_WAIT: return worker_wait(handle,1,timeout);
+    default: return STATUS_INVALID_PARAMETER;
+    }
+    return get_error();
+}

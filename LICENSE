@@ -1,0 +1,44 @@
+Execute licensing
+
+The MIT License below applies to original, independently authored Execute code.
+Third-party code retains its copyright notices and licenses, including where
+it has been copied or adapted into Execute.
+
+Component                         License
+Original Execute code             MIT
+kwemu and code derived from it    GPL-2.0-or-later
+Wine and code derived from it     LGPL-2.1-or-later, subject to per-file notices
+WebAudio TinySynth                Apache-2.0
+
+Distributed WebAssembly modules
+
+process.wasm combines Execute, kwemu, and Wine code. The combined binary is
+distributed under GPL-3.0-only. Its source components retain their licenses.
+process-server.wasm combines Execute code with Wine server code and is
+distributed under LGPL-2.1-or-later.
+
+The GPLv3 text is in LICENSES/GPL-3.0-only.txt in the source repository.
+Runtime distributions include this notice and the license texts in their
+licenses directory.
+
+MIT License
+
+Copyright (c) 2026 Execute contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

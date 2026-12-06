@@ -1,0 +1,11 @@
+// Japanese text in the Unicode menu resource.
+#pragma code_page(65001)
+LANGUAGE 17, 1
+101 BITMAP "sample.bmp"
+MAINMENU MENU
+BEGIN
+    POPUP "ファイル"
+    BEGIN
+        MENUITEM "閉じる", 1001
+    END
+END
