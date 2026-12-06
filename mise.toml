@@ -2,5 +2,10 @@
 node = "26.14.0"
 pnpm = "12.26.0"
 zig = "0.16.0"
-"aqua:WebAssembly/wabt" = "1.0.41"
 "aqua:WebAssembly/binaryen" = "130"
+
+[tools."github:WebAssembly/wabt"]
+version = "1.0.41"
+asset_pattern = "wabt-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz"
+strip_components = 1
+bin_path = "bin"
