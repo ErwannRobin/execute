@@ -3,44 +3,59 @@ name: Publish library to npm
 on:
   push:
     tags: ['lib-v*']
-
-permissions:
-  contents: read
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing library release tag (lib-v1.2.3)
+        required: true
+        type: string
 
 jobs:
   publish:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
     steps:
+      - name: Resolve release tag
+        id: release
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern="^lib-v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          if [[ ! "$RELEASE_TAG" =~ $pattern ]]; then
+            printf 'Expected a version tag such as lib-v1.2.3, got %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          version=${RELEASE_TAG#lib-v}
+          dist_tag=latest
+          if [[ "$version" == *-* ]]; then
+            dist_tag=next
+          fi
+          printf 'ref=refs/tags/%s\nversion=%s\ndist_tag=%s\n' "$RELEASE_TAG" "$version" "$dist_tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ steps.release.outputs.ref }}
           submodules: true
           persist-credentials: false
 
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
       - run: pnpm install --frozen-lockfile
 
-      - name: Set package version from tag
-        id: release
+      - name: Prepare package metadata
         working-directory: lib
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
-          version=${GITHUB_REF_NAME#lib-v}
-          number='(0|[1-9][0-9]*)'
-          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-          pattern="^$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
-          if [[ ! "$version" =~ $pattern ]]; then
-            printf 'Expected a version tag such as lib-v1.2.3, got %s\n' "$GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-          npm version "$version" --allow-same-version --no-git-tag-version --ignore-scripts
-          dist_tag=latest
-          if [[ "$version" == *-* ]]; then
-            dist_tag=next
-          fi
-          printf 'version=%s\ndist_tag=%s\n' "$version" "$dist_tag" >> "$GITHUB_OUTPUT"
+          npm version "$VERSION" --allow-same-version --no-git-tag-version --ignore-scripts
+          npm pkg set repository.type=git "repository.url=git+https://github.com/$GITHUB_REPOSITORY.git" repository.directory=lib
 
       - name: Build and pack library
         working-directory: lib
@@ -50,8 +65,4 @@ jobs:
         env:
           VERSION: ${{ steps.release.outputs.version }}
           DIST_TAG: ${{ steps.release.outputs.dist_tag }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/execute-publish.npmrc
-        run: |
-          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          npm publish "$RUNNER_TEMP/disjukr-execute-$VERSION.tgz" --registry https://registry.npmjs.org/ --access public --tag "$DIST_TAG"
+        run: npm publish "$RUNNER_TEMP/disjukr-execute-$VERSION.tgz" --registry https://registry.npmjs.org/ --access public --tag "$DIST_TAG"
